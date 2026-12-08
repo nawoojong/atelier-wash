@@ -1,0 +1,6 @@
+{
+  "name": "Atelier Wash — 수채화 페인팅 레퍼런스 스튜디오",
+  "description": "사진을 수채화 스타일로 변환하고 보유 물감 팔레트에 맞춰 전체 색채 재매핑, 화지 크기별 붓터치 조절, 명암 밸류 맵, 밑그림 추출, 조색 가이드, 채색 순서를 제공하는 순수 프론트엔드 화실 웹 앱",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
