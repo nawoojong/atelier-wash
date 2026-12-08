@@ -5,6 +5,7 @@ import { CameraModal } from './components/CameraModal';
 import { ExportModal } from './components/ExportModal';
 import { GithubDeployModal } from './components/GithubDeployModal';
 import { GuideAndStepsPanel } from './components/GuideAndStepsPanel';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { PaletteMixingPanel } from './components/PaletteMixingPanel';
 import { SizeBrushPanel } from './components/SizeBrushPanel';
 import { PALETTE_PRESETS, SAMPLE_SCENES, STANDARD_PIGMENTS } from './data/pigments';
@@ -668,6 +669,8 @@ export default function App() {
         isOpen={isGithubOpen}
         onClose={() => setIsGithubOpen(false)}
       />
+
+      <OfflineIndicator />
     </div>
   );
 }

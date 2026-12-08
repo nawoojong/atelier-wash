@@ -18,6 +18,7 @@ import {
   WatercolorSettings,
 } from '../types/studio';
 import { PipelineOutputs } from '../utils/watercolorEngine';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface CanvasViewportProps {
   sourceImageData: ImageData | null;
@@ -386,6 +387,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               {gridDark ? '어두운 선' : '밝은 선'}
             </button>
           )}
+
+          <PWAInstallButton />
         </div>
       </div>
 
