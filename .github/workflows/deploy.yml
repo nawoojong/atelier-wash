@@ -29,7 +29,11 @@ jobs:
       - name: Install dependencies
         run: |
           if [ -f package-lock.json ]; then
-            npm ci
+            npm ci --no-audit --no-fund || {
+              echo "package-lock.json is out of sync; falling back to clean npm install..."
+              rm -f package-lock.json
+              npm install --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
+            }
           else
             npm install --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
           fi
