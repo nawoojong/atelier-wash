@@ -8,6 +8,7 @@ import {
 } from '../types/studio';
 import {
   clamp255,
+  harmonizeOklabColor,
   mapRgbAndGranulationViaLut,
   PaletteGamutModel,
   solveMixingRecipe,
@@ -502,7 +503,7 @@ function smoothLuminanceField(
   return out;
 }
 
-function applyWatercolorKuwahara(
+function applyLightweightSmooth(
   src: Uint8ClampedArray,
   lum: Float32Array,
   width: number,
@@ -510,72 +511,39 @@ function applyWatercolorKuwahara(
   radius: number
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(src.length);
-  if (radius <= 1) {
-    out.set(src);
-    return out;
-  }
-
-  const r = Math.min(9, Math.max(2, Math.round(radius)));
-  const step = r >= 6 ? 2 : 1;
-
+  const r = Math.min(4, Math.max(1, Math.round(radius * 0.5)));
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
-      let bestVar = Infinity;
-      let bestR = 0;
-      let bestG = 0;
-      let bestB = 0;
+      const idx = y * width + x;
+      const p0 = idx * 4;
+      const cLum = lum[idx];
+      let sumR = src[p0];
+      let sumG = src[p0 + 1];
+      let sumB = src[p0 + 2];
+      let wSum = 1;
 
-      const qBounds = [
-        [Math.max(0, x - r), x, Math.max(0, y - r), y],
-        [x, Math.min(width - 1, x + r), Math.max(0, y - r), y],
-        [Math.max(0, x - r), x, y, Math.min(height - 1, y + r)],
-        [x, Math.min(width - 1, x + r), y, Math.min(height - 1, y + r)],
-      ];
-
-      for (let q = 0; q < 4; q++) {
-        const [x0, x1, y0, y1] = qBounds[q];
-        let sumR = 0;
-        let sumG = 0;
-        let sumB = 0;
-        let sumL = 0;
-        let sumL2 = 0;
-        let count = 0;
-
-        for (let yy = y0; yy <= y1; yy += step) {
-          const rowOff = yy * width;
-          for (let xx = x0; xx <= x1; xx += step) {
-            const idx = rowOff + xx;
-            const p = idx * 4;
-            const l = lum[idx];
-            sumR += src[p];
-            sumG += src[p + 1];
-            sumB += src[p + 2];
-            sumL += l;
-            sumL2 += l * l;
-            count++;
-          }
-        }
-
-        if (count > 0) {
-          const meanL = sumL / count;
-          const variance = sumL2 / count - meanL * meanL;
-          if (variance < bestVar) {
-            bestVar = variance;
-            bestR = sumR / count;
-            bestG = sumG / count;
-            bestB = sumB / count;
-          }
+      for (let dy = -r; dy <= r; dy += Math.max(1, r)) {
+        const yy = Math.max(0, Math.min(height - 1, y + dy));
+        for (let dx = -r; dx <= r; dx += Math.max(1, r)) {
+          if (dx === 0 && dy === 0) continue;
+          const xx = Math.max(0, Math.min(width - 1, x + dx));
+          const nIdx = yy * width + xx;
+          const dLum = Math.abs(lum[nIdx] - cLum) / 255;
+          const w = Math.exp(-(dLum * dLum) / 0.018);
+          const np = nIdx * 4;
+          sumR += src[np] * w;
+          sumG += src[np + 1] * w;
+          sumB += src[np + 2] * w;
+          wSum += w;
         }
       }
 
-      const dst = (y * width + x) * 4;
-      out[dst] = bestR;
-      out[dst + 1] = bestG;
-      out[dst + 2] = bestB;
-      out[dst + 3] = 255;
+      out[p0] = clamp255(sumR / wSum);
+      out[p0 + 1] = clamp255(sumG / wSum);
+      out[p0 + 2] = clamp255(sumB / wSum);
+      out[p0 + 3] = 255;
     }
   }
-
   return out;
 }
 
@@ -641,10 +609,10 @@ export function runWatercolorPipelineRaw(
   const mode =
     MODE_SHADER_CONFIGS.find((m) => m.id === settings.stylePresetId) ?? MODE_SHADER_CONFIGS[0];
   const baseMetrics = computeSizeMetrics(settings);
-  const resScale = Math.max(width, height) / 680;
+  const resScale = Math.max(width, height) / 1120;
   const scaledRadius = Math.max(
     1,
-    Math.min(11, Math.round(baseMetrics.effectiveBrushRadius * resScale))
+    Math.min(8, Math.round(baseMetrics.effectiveBrushRadius * Math.max(0.5, resScale)))
   );
 
   const totalPixels = width * height;
@@ -653,9 +621,6 @@ export function runWatercolorPipelineRaw(
     const p = i * 4;
     srcLum[i] = 0.299 * src[p] + 0.587 * src[p + 1] + 0.114 * src[p + 2];
   }
-
-  const sketchSmoothRadius = Math.max(1, Math.round(scaledRadius * 0.55));
-  const structLum = smoothLuminanceField(srcLum, width, height, sketchSmoothRadius);
 
   let wcOut: Uint8ClampedArray;
   let linerSheetOut: Uint8ClampedArray | undefined = precomputedLinerSheetBuffer;
@@ -669,22 +634,19 @@ export function runWatercolorPipelineRaw(
   if (precomputedWatercolorBuffer) {
     wcOut = precomputedWatercolorBuffer;
   } else {
-    // CPU Fallback if WebGL2 unavailable
-    const abstracted = applyWatercolorKuwahara(src, srcLum, width, height, scaledRadius);
-    const detailBlend = baseMetrics.effectiveDetailPreserve * 0.35;
+    // Lightweight safe CPU fallback when WebGL2 is unavailable or temporarily resetting
+    const smoothed = applyLightweightSmooth(src, srcLum, width, height, scaledRadius);
     const remapBlend = settings.paletteRemapStrength / 100;
     const washLift = (settings.washTransparency / 100) * 0.14;
     const wetEdgeStrength = mode.wetEdgeStrength * (settings.wetEdgeIntensity / 55);
-    const grainStrength = mode.paperStrength * (settings.paperGrain / 45) * 0.45;
+    const grainStrength = mode.paperStrength * (settings.paperGrain / 45) * 0.35;
 
     const painterly = new Uint8ClampedArray(src.length);
-    const granulationMap = new Float32Array(totalPixels);
-
     for (let i = 0; i < totalPixels; i++) {
       const p = i * 4;
-      let r = abstracted[p] * (1 - detailBlend) + src[p] * detailBlend;
-      let g = abstracted[p + 1] * (1 - detailBlend) + src[p + 1] * detailBlend;
-      let b = abstracted[p + 2] * (1 - detailBlend) + src[p + 2] * detailBlend;
+      let r = smoothed[p];
+      let g = smoothed[p + 1];
+      let b = smoothed[p + 2];
 
       if (replaceDarkWash) {
         const sLum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
@@ -699,39 +661,29 @@ export function runWatercolorPipelineRaw(
         }
       }
 
-      const [mr, mg, mb, gran] = mapRgbAndGranulationViaLut(
-        gamutModel.lut,
-        gamutModel.granulationLut,
-        r,
-        g,
-        b
-      );
-      granulationMap[i] = gran * remapBlend;
-
-      let rr = r * (1 - remapBlend) + mr * remapBlend;
-      let gg = g * (1 - remapBlend) + mg * remapBlend;
-      let bb = b * (1 - remapBlend) + mb * remapBlend;
-
-      if (replaceDarkWash) {
-        const outLum = (0.299 * rr + 0.587 * gg + 0.114 * bb) / 255;
-        if (outLum < 0.31) {
-          const floorMask = 1 - smoothstep(0.16, 0.31, outLum);
-          const targetOut = 0.31 + 0.07 * Math.min(1, outLum / 0.31);
-          const safeOut = Math.max(0.06, outLum);
-          const ratio = (targetOut / safeOut) * floorMask * 0.9 + (1 - floorMask * 0.9);
-          rr = Math.min(240, Math.max(15, rr) * ratio);
-          gg = Math.min(240, Math.max(15, gg) * ratio);
-          bb = Math.min(240, Math.max(15, bb) * ratio);
-        }
+      if (remapBlend > 0.01) {
+        const [mr, mg, mb] = mapRgbAndGranulationViaLut(
+          gamutModel.lut,
+          gamutModel.granulationLut,
+          r,
+          g,
+          b
+        );
+        [r, g, b] = harmonizeOklabColor(r, g, b, [mr, mg, mb], remapBlend);
       }
 
-      painterly[p] = clamp255(rr * (1 - washLift) + 250 * washLift);
-      painterly[p + 1] = clamp255(gg * (1 - washLift) + 249 * washLift);
-      painterly[p + 2] = clamp255(bb * (1 - washLift) + 247 * washLift);
+      painterly[p] = clamp255(r * (1 - washLift) + 250 * washLift);
+      painterly[p + 1] = clamp255(g * (1 - washLift) + 249 * washLift);
+      painterly[p + 2] = clamp255(b * (1 - washLift) + 247 * washLift);
       painterly[p + 3] = 255;
     }
 
     wcOut = new Uint8ClampedArray(painterly.length);
+    if (linerActive) {
+      linerSheetOut = new Uint8ClampedArray(painterly.length);
+    }
+
+    const structLum = smoothLuminanceField(srcLum, width, height, Math.max(1, Math.round(scaledRadius * 0.5)));
     for (let y = 0; y < height; y++) {
       const ym = y > 0 ? y - 1 : 0;
       const yp = y < height - 1 ? y + 1 : height - 1;
@@ -740,122 +692,44 @@ export function runWatercolorPipelineRaw(
         const xp = x < width - 1 ? x + 1 : width - 1;
         const pixelIdx = y * width + x;
         const idx = pixelIdx * 4;
-        const pL = (y * width + xm) * 4;
-        const pR = (y * width + xp) * 4;
-        const pU = (ym * width + x) * 4;
-        const pD = (yp * width + x) * 4;
 
-        const lumL = 0.299 * painterly[pL] + 0.587 * painterly[pL + 1] + 0.114 * painterly[pL + 2];
-        const lumR = 0.299 * painterly[pR] + 0.587 * painterly[pR + 1] + 0.114 * painterly[pR + 2];
-        const lumU = 0.299 * painterly[pU] + 0.587 * painterly[pU + 1] + 0.114 * painterly[pU + 2];
-        const lumD = 0.299 * painterly[pD] + 0.587 * painterly[pD + 1] + 0.114 * painterly[pD + 2];
-
+        const lumL = srcLum[y * width + xm];
+        const lumR = srcLum[y * width + xp];
+        const lumU = srcLum[ym * width + x];
+        const lumD = srcLum[yp * width + x];
         const grad = Math.abs(lumR - lumL) + Math.abs(lumD - lumU);
-        const edgeFactor = Math.min(1, grad / 70) * wetEdgeStrength;
-        const grain = paperGrainNoise(x, y);
-        const totalGrain = grainStrength * (1 + granulationMap[pixelIdx] * 0.4);
-        const paperFactor = 1 - totalGrain * (1 - grain);
+        const edgeFactor = Math.min(1, grad / 75) * wetEdgeStrength;
+        const paperFactor = 1 - grainStrength * (1 - paperGrainNoise(x, y));
 
-        let wr = clamp255(painterly[idx] * (1 - edgeFactor * 0.45) * paperFactor);
-        let wg = clamp255(painterly[idx + 1] * (1 - edgeFactor * 0.42) * paperFactor);
-        let wb = clamp255(painterly[idx + 2] * (1 - edgeFactor * 0.38) * paperFactor);
+        let wr = clamp255(painterly[idx] * (1 - edgeFactor * 0.35) * paperFactor);
+        let wg = clamp255(painterly[idx + 1] * (1 - edgeFactor * 0.33) * paperFactor);
+        let wb = clamp255(painterly[idx + 2] * (1 - edgeFactor * 0.3) * paperFactor);
 
-        if (!linerActive && mode.inkLineStrength > 0.2) {
-          const sGrad =
-            Math.abs(structLum[y * width + xp] - structLum[y * width + xm]) +
-            Math.abs(structLum[yp * width + x] - structLum[ym * width + x]);
-          if (sGrad > 36) {
-            const inkAlpha = Math.min(0.8, ((sGrad - 36) / 60) * mode.inkLineStrength);
-            wr = clamp255(wr * (1 - inkAlpha) + 35 * inkAlpha);
-            wg = clamp255(wg * (1 - inkAlpha) + 31 * inkAlpha);
-            wb = clamp255(wb * (1 - inkAlpha) + 28 * inkAlpha);
-          }
+        const sGrad =
+          Math.abs(structLum[y * width + xp] - structLum[y * width + xm]) +
+          Math.abs(structLum[yp * width + x] - structLum[ym * width + x]);
+        const contourAlpha = sGrad > 34 ? Math.min(0.88, ((sGrad - 34) / 56)) : 0;
+
+        if (linerActive && contourAlpha > 0.02) {
+          wr = clamp255(wr * (1 - contourAlpha) + 24 * contourAlpha);
+          wg = clamp255(wg * (1 - contourAlpha) + 25 * contourAlpha);
+          wb = clamp255(wb * (1 - contourAlpha) + 27 * contourAlpha);
+        } else if (!linerActive && mode.inkLineStrength > 0.2 && contourAlpha > 0.02) {
+          const ink = contourAlpha * mode.inkLineStrength;
+          wr = clamp255(wr * (1 - ink) + 32 * ink);
+          wg = clamp255(wg * (1 - ink) + 30 * ink);
+          wb = clamp255(wb * (1 - ink) + 28 * ink);
         }
 
         wcOut[idx] = wr;
         wcOut[idx + 1] = wg;
         wcOut[idx + 2] = wb;
         wcOut[idx + 3] = 255;
-      }
-    }
 
-    // CPU Fallback Pass 5: Waterproof Pigment Liner & Cross-Hatching
-    if (linerActive) {
-      linerSheetOut = new Uint8ClampedArray(wcOut.length);
-      const srcNorm = new Float32Array(totalPixels);
-      for (let i = 0; i < totalPixels; i++) {
-        srcNorm[i] = srcLum[i] / 255;
-      }
-      const nib = settings.pigmentLiner.nibPreset;
-      const rLiner = nib === '0.1' ? 1 : nib === '0.3' ? 2 : 3;
-      const lg1 = separableBoxBlur2Pass(srcNorm, width, height, rLiner);
-      const lg2 = separableBoxBlur2Pass(srcNorm, width, height, Math.max(2, Math.round(rLiner * 1.7)));
-      const lShadow = separableBoxBlur2Pass(srcNorm, width, height, 3);
-      const linerThresh = mode.xdogThreshold + (nib === '0.1' ? 0.008 : nib === '0.5' ? -0.012 : 0);
-
-      const rawEdge = new Float32Array(totalPixels);
-      for (let i = 0; i < totalPixels; i++) {
-        const xdog = 1 + mode.xdogSharpness * (lg1[i] - 0.992 * lg2[i]);
-        let st = xdog < linerThresh ? Math.min(1, Math.max(0, -Math.tanh(6.2 * (xdog - linerThresh)))) : 0;
-        st *= 1 - mode.sketchHighlightSuppress * smoothstep(0.68, 0.92, lg2[i]);
-        rawEdge[i] = st;
-      }
-
-      const dilateR = nib === '0.1' ? 0 : nib === '0.3' ? 1 : 2;
-      const enableHatch = settings.pigmentLiner.shadowMode === 'contour-with-hatching';
-      const normScale = 1120 / Math.max(1, Math.max(width, height));
-      const hFreq = nib === '0.1' ? 0.185 : nib === '0.3' ? 0.155 : 0.125;
-      const hDuty = nib === '0.1' ? 0.77 : nib === '0.3' ? 0.67 : 0.56;
-
-      for (let y = 0; y < height; y++) {
-        for (let x = 0; x < width; x++) {
-          const pIdx = y * width + x;
-          const idx = pIdx * 4;
-          let contour = rawEdge[pIdx];
-          if (dilateR > 0) {
-            for (let dy = -dilateR; dy <= dilateR; dy++) {
-              const yy = Math.max(0, Math.min(height - 1, y + dy));
-              for (let dx = -dilateR; dx <= dilateR; dx++) {
-                const dist = Math.hypot(dx, dy);
-                if (dist > dilateR + 0.45) continue;
-                const xx = Math.max(0, Math.min(width - 1, x + dx));
-                const w = Math.max(0, 1 - dist / (dilateR + 0.75));
-                contour = Math.max(contour, rawEdge[yy * width + xx] * w);
-              }
-            }
-          }
-          contour = smoothstep(0.14, 0.56, contour);
-
-          let hatch = 0;
-          if (enableHatch) {
-            const sLum = lShadow[pIdx];
-            const dMask1 = 1 - smoothstep(0.22, 0.29, sLum);
-            const dMask2 = 1 - smoothstep(0.1, 0.16, sLum);
-            if (dMask1 > 0.01) {
-              const bx = x * normScale;
-              const by = y * normScale;
-              const wobble = Math.sin(bx * 0.05 + by * 0.03) * 1.1;
-              const c1 = (bx + by + wobble) * hFreq;
-              const frac1 = c1 - Math.floor(c1);
-              const s1 = smoothstep(hDuty, Math.min(0.96, hDuty + 0.16), Math.abs(frac1 - 0.5) * 2);
-              hatch = s1 * dMask1 * 0.88;
-              if (dMask2 > 0.01) {
-                const c2 = (bx - by - wobble) * (hFreq * 1.06);
-                const frac2 = c2 - Math.floor(c2);
-                const s2 = smoothstep(hDuty, Math.min(0.96, hDuty + 0.16), Math.abs(frac2 - 0.5) * 2);
-                hatch = Math.max(hatch, s2 * dMask2 * 0.92);
-              }
-            }
-          }
-
-          const inkAlpha = Math.min(0.96, Math.max(contour * 0.94, hatch * 0.9));
-          wcOut[idx] = clamp255(wcOut[idx] * (1 - inkAlpha) + 22 * inkAlpha);
-          wcOut[idx + 1] = clamp255(wcOut[idx + 1] * (1 - inkAlpha) + 24 * inkAlpha);
-          wcOut[idx + 2] = clamp255(wcOut[idx + 2] * (1 - inkAlpha) + 26 * inkAlpha);
-
-          linerSheetOut[idx] = clamp255(255 * (1 - inkAlpha) + 22 * inkAlpha);
-          linerSheetOut[idx + 1] = clamp255(255 * (1 - inkAlpha) + 24 * inkAlpha);
-          linerSheetOut[idx + 2] = clamp255(255 * (1 - inkAlpha) + 26 * inkAlpha);
+        if (linerSheetOut) {
+          linerSheetOut[idx] = clamp255(255 * (1 - contourAlpha) + 24 * contourAlpha);
+          linerSheetOut[idx + 1] = clamp255(255 * (1 - contourAlpha) + 25 * contourAlpha);
+          linerSheetOut[idx + 2] = clamp255(255 * (1 - contourAlpha) + 27 * contourAlpha);
           linerSheetOut[idx + 3] = 255;
         }
       }
@@ -867,21 +741,9 @@ export function runWatercolorPipelineRaw(
     ? precomputedSketchBuffer
     : new Uint8ClampedArray(wcOut.length);
 
-  // CPU XDoG fallback fields only computed when WebGL2 sketch buffer is unavailable
-  let cpuG1: Float32Array | null = null;
-  let cpuG2: Float32Array | null = null;
-  let cpuValSmooth: Float32Array | null = null;
-
+  let cpuEdgeField: Float32Array | null = null;
   if (!precomputedSketchBuffer) {
-    const wcLumNorm = new Float32Array(totalPixels);
-    for (let i = 0; i < totalPixels; i++) {
-      const p = i * 4;
-      wcLumNorm[i] = (0.299 * wcOut[p] + 0.587 * wcOut[p + 1] + 0.114 * wcOut[p + 2]) / 255;
-    }
-    const rBase = Math.max(1, Math.round(mode.xdogSigma * (0.75 + (settings.sketchSimplification / 100) * 1.1)));
-    cpuG1 = separableBoxBlur2Pass(wcLumNorm, width, height, rBase);
-    cpuG2 = separableBoxBlur2Pass(wcLumNorm, width, height, Math.max(2, Math.round(rBase * 1.65)));
-    cpuValSmooth = separableBoxBlur2Pass(wcLumNorm, width, height, Math.max(3, Math.round(rBase * 2.4)));
+    cpuEdgeField = smoothLuminanceField(srcLum, width, height, Math.max(1, Math.round(scaledRadius * 0.6)));
   }
 
   const stepBuffers = [
@@ -901,12 +763,6 @@ export function runWatercolorPipelineRaw(
   const stageCounts = [0, 0, 0, 0];
   const stageSamples: Array<Array<[number, number, number]>> = [[], [], [], []];
   const globalSamples: Array<[number, number, number]> = [];
-
-  const sketchThresh =
-    mode.xdogThreshold +
-    ((settings.sketchSensitivity - 55) / 100) * 0.025 -
-    ((settings.sketchSimplification - 52) / 100) * 0.016;
-  const sketchDarkness = 0.28 + (settings.sketchWeight / 100) * 0.85;
   const sampleStride = Math.max(1, Math.floor(totalPixels / 2400));
 
   for (let y = 0; y < height; y++) {
@@ -935,42 +791,22 @@ export function runWatercolorPipelineRaw(
       valueOut[idx + 2] = clamp255(qVal + 3);
       valueOut[idx + 3] = 255;
 
-      // CPU XDoG Underdrawing Fallback (only runs if WebGL2 sketch buffer is absent)
+      // Lightweight Sketch fallback only if WebGL2 sketch buffer is absent
       let lineStrength = 0;
-      if (!precomputedSketchBuffer && cpuG1 && cpuG2 && cpuValSmooth) {
-        const g1 = cpuG1[pixelIdx];
-        const g2 = cpuG2[pixelIdx];
-        const xdog = 1 + mode.xdogSharpness * (g1 - 0.992 * g2);
-        let stroke = xdog < sketchThresh ? Math.min(1, Math.max(0, -Math.tanh(5.8 * (xdog - sketchThresh)))) : 0;
-        const hlFactor = 1 - mode.sketchHighlightSuppress * smoothstep(0.66, 0.9, g2);
-        stroke = Math.min(1, stroke * hlFactor * sketchDarkness);
-
-        let guideAlpha = 0;
-        if (settings.sketchShadowBoundary) {
-          const z = (v: number) => (v >= 0.68 ? 2 : v >= 0.36 ? 1 : 0);
-          const zC = z(cpuValSmooth[pixelIdx]);
-          const diff =
-            zC !== z(cpuValSmooth[y * width + xm]) ||
-            zC !== z(cpuValSmooth[y * width + xp]) ||
-            zC !== z(cpuValSmooth[ym * width + x]) ||
-            zC !== z(cpuValSmooth[yp * width + x]);
-          if (diff && (((x + y) % 10) < 5)) {
-            guideAlpha = 0.27;
-          }
-        }
-
+      if (!precomputedSketchBuffer && cpuEdgeField) {
+        const grad =
+          Math.abs(cpuEdgeField[y * width + xp] - cpuEdgeField[y * width + xm]) +
+          Math.abs(cpuEdgeField[yp * width + x] - cpuEdgeField[ym * width + x]);
+        const stroke = Math.min(1, Math.max(0, (grad - 18) / 48)) * (0.35 + (settings.sketchWeight / 100) * 0.65);
         const paperFactor = settings.sketchPencilTexture ? 0.55 + 0.5 * paperGrainNoise(x, y) : 1.0;
-        lineStrength = Math.min(0.95, Math.max(stroke * paperFactor, guideAlpha));
+        lineStrength = Math.min(0.92, stroke * paperFactor);
         const bgR = settings.sketchPencilTexture ? 250 : 255;
         const bgG = settings.sketchPencilTexture ? 249 : 255;
         const bgB = settings.sketchPencilTexture ? 247 : 255;
-        const fgR = settings.sketchPencilTexture ? 58 : 28;
-        const fgG = settings.sketchPencilTexture ? 61 : 30;
-        const fgB = settings.sketchPencilTexture ? 66 : 34;
 
-        sketchOut[idx] = clamp255(bgR * (1 - lineStrength) + fgR * lineStrength);
-        sketchOut[idx + 1] = clamp255(bgG * (1 - lineStrength) + fgG * lineStrength);
-        sketchOut[idx + 2] = clamp255(bgB * (1 - lineStrength) + fgB * lineStrength);
+        sketchOut[idx] = clamp255(bgR * (1 - lineStrength) + 42 * lineStrength);
+        sketchOut[idx + 1] = clamp255(bgG * (1 - lineStrength) + 44 * lineStrength);
+        sketchOut[idx + 2] = clamp255(bgB * (1 - lineStrength) + 48 * lineStrength);
         sketchOut[idx + 3] = 255;
       } else {
         lineStrength = (255 - sketchOut[idx]) / 255;

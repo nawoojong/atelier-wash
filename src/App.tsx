@@ -188,10 +188,16 @@ export default function App() {
   // WebGL2 Engine instance (with automatic 2D CPU fallback)
   const webglEngineRef = useRef<WebGLWatercolorEngine | null>(null);
   const [isWebGL2Supported, setIsWebGL2Supported] = useState<boolean>(true);
+  const [contextRestoreTick, setContextRestoreTick] = useState<number>(0);
 
   useEffect(() => {
     try {
-      webglEngineRef.current = new WebGLWatercolorEngine();
+      webglEngineRef.current = new WebGLWatercolorEngine({
+        onContextRestored: () => {
+          setIsWebGL2Supported(true);
+          setContextRestoreTick((t) => t + 1);
+        },
+      });
       setIsWebGL2Supported(true);
     } catch {
       webglEngineRef.current = null;
@@ -294,7 +300,7 @@ export default function App() {
 
   // Render mini thumbnails for all 6 subject modes whenever photo or palette changes
   useEffect(() => {
-    if (!sourceImageData || !webglEngineRef.current) {
+    if (!sourceImageData || !webglEngineRef.current || webglEngineRef.current.isContextLostState()) {
       setPresetThumbnails({});
       return;
     }
@@ -331,6 +337,7 @@ export default function App() {
             height: tiny.height,
             brushScaleRatio: 0.72,
             settings: thumbSettings,
+            isInteractiveProxy: true,
           },
           gamutModel,
           gamutSignature
@@ -342,7 +349,7 @@ export default function App() {
     } catch {
       // ignore thumbnail fallback errors
     }
-  }, [sourceImageData, sourceVersion, gamutModel, gamutSignature]);
+  }, [sourceImageData, sourceVersion, gamutModel, gamutSignature, contextRestoreTick]);
 
   const loadSampleScene = useCallback(
     (scene: SampleScene) => {
@@ -441,7 +448,8 @@ export default function App() {
       let glWatercolor: Uint8ClampedArray | undefined;
       let glSketch: Uint8ClampedArray | undefined;
       let glLinerSheet: Uint8ClampedArray | undefined;
-      if (webglEngineRef.current) {
+      const engine = webglEngineRef.current;
+      if (engine && !engine.isContextLostState()) {
         try {
           const metrics = computeSizeMetrics(settings);
           const srcKey = [
@@ -465,21 +473,24 @@ export default function App() {
             brushScaleRatio: metrics.brushScaleRatio,
             settings,
             modeOverride: qaModeOverrides[settings.stylePresetId],
+            isInteractiveProxy: !isHq,
           };
 
-          glWatercolor = webglEngineRef.current.render(
+          glWatercolor = engine.render(
             adjusted,
             passParams,
             gamutModel,
             gamutSignature
           );
           if (settings.pigmentLiner.enabled) {
-            glLinerSheet = webglEngineRef.current.renderLinerSheet(passParams);
+            glLinerSheet = engine.renderLinerSheet(passParams);
           }
-          glSketch = webglEngineRef.current.renderSketch(passParams);
+          glSketch = engine.renderSketch(passParams);
         } catch {
-          webglEngineRef.current = null;
-          setIsWebGL2Supported(false);
+          if (!engine.isContextLostState()) {
+            webglEngineRef.current = null;
+            setIsWebGL2Supported(false);
+          }
           glWatercolor = undefined;
           glSketch = undefined;
           glLinerSheet = undefined;
@@ -541,7 +552,7 @@ export default function App() {
 
     const hqTimer = window.setTimeout(() => {
       dispatchRender(1120, true);
-    }, 220);
+    }, 250);
 
     return () => {
       window.clearTimeout(proxyTimer);
@@ -555,6 +566,7 @@ export default function App() {
     gamutModel,
     gamutSignature,
     qaModeOverrides,
+    contextRestoreTick,
   ]);
 
   const autoLinerByUrbanRef = useRef<boolean>(false);

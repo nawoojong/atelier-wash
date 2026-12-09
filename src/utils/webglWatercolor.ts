@@ -9,6 +9,20 @@ export interface WebGLPassParams {
   brushScaleRatio: number;
   settings: WatercolorSettings;
   modeOverride?: Partial<ModeShaderConfig>;
+  isInteractiveProxy?: boolean;
+}
+
+export interface GLCapabilities {
+  canRenderHalfFloat: boolean;
+  canLinearFilterHalfFloat: boolean;
+  maxTextureSize: number;
+  internalFormatName: 'RGBA16F' | 'RGBA8';
+}
+
+export interface WebGLEngineOptions {
+  onContextLost?: () => void;
+  onContextRestored?: () => void;
+  forceNearestHalfFloat?: boolean;
 }
 
 function resolveModeConfig(params: WebGLPassParams): ModeShaderConfig {
@@ -16,6 +30,66 @@ function resolveModeConfig(params: WebGLPassParams): ModeShaderConfig {
     MODE_SHADER_CONFIGS.find((m) => m.id === params.settings.stylePresetId) ??
     MODE_SHADER_CONFIGS[0];
   return params.modeOverride ? { ...base, ...params.modeOverride } : base;
+}
+
+export function detectCapabilities(
+  gl: WebGL2RenderingContext,
+  forceNearestHalfFloat = false
+): GLCapabilities {
+  const maxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 4096;
+  const extColorHalf = gl.getExtension('EXT_color_buffer_half_float');
+  const extColorFloat = gl.getExtension('EXT_color_buffer_float');
+  const extFloatLinear = gl.getExtension('OES_texture_float_linear');
+  const extHalfLinear = gl.getExtension('OES_texture_half_float_linear');
+
+  let canRenderHalfFloat = Boolean(extColorHalf || extColorFloat);
+  let canLinearFilterHalfFloat =
+    !forceNearestHalfFloat && Boolean(extFloatLinear || extHalfLinear);
+
+  if (canRenderHalfFloat) {
+    // Hardware completeness probe for RGBA16F FBO attachment
+    const probeTex = gl.createTexture();
+    const probeFbo = gl.createFramebuffer();
+    if (probeTex && probeFbo) {
+      gl.bindTexture(gl.TEXTURE_2D, probeTex);
+      const filter = canLinearFilterHalfFloat ? gl.LINEAR : gl.NEAREST;
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 4, 4, 0, gl.RGBA, gl.HALF_FLOAT, null);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, probeFbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, probeTex, 0);
+      let status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+
+      if (status !== gl.FRAMEBUFFER_COMPLETE && canLinearFilterHalfFloat) {
+        // Fallback probe: test NEAREST filtering on RGBA16F
+        canLinearFilterHalfFloat = false;
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+      }
+
+      if (status !== gl.FRAMEBUFFER_COMPLETE) {
+        canRenderHalfFloat = false;
+        canLinearFilterHalfFloat = true;
+      }
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.deleteFramebuffer(probeFbo);
+      gl.deleteTexture(probeTex);
+    } else {
+      canRenderHalfFloat = false;
+    }
+  }
+
+  return {
+    canRenderHalfFloat,
+    canLinearFilterHalfFloat: canRenderHalfFloat ? canLinearFilterHalfFloat : !forceNearestHalfFloat,
+    maxTextureSize,
+    internalFormatName: canRenderHalfFloat ? 'RGBA16F' : 'RGBA8',
+  };
 }
 
 const VERTEX_SHADER_SRC = `#version 300 es
@@ -27,304 +101,29 @@ void main() {
 }
 `;
 
-// Pass 1A: Sobel Structure Tensor -> Tangent Angle & Coherence (encoded in RGBA8)
-const PASS1A_TENSOR_FRAG = `#version 300 es
+const GLSL_PRELUDE = `#version 300 es
 precision highp float;
-in vec2 vUv;
-uniform sampler2D uSource;
-uniform vec2 uTexel;
-out vec4 fragColor;
 
-vec3 toLinear(vec3 srgb) {
-  return pow(max(srgb, vec3(0.0)), vec3(2.2));
+vec2 safeNormalize2(vec2 v) {
+  return v * inversesqrt(max(dot(v, v), 1e-6));
 }
 
-float lumaLinear(vec3 c) {
-  return dot(c, vec3(0.2126, 0.7152, 0.0722));
+float safePow(float x, float e) {
+  return pow(max(x, 0.0), e);
 }
 
-void main() {
-  float jxx = 0.0;
-  float jxy = 0.0;
-  float jyy = 0.0;
-
-  // 3x3 smoothed Sobel structure tensor in Linear space
-  for (int dy = -1; dy <= 1; dy++) {
-    for (int dx = -1; dx <= 1; dx++) {
-      vec2 p = vUv + vec2(float(dx), float(dy)) * uTexel;
-      float tl = lumaLinear(toLinear(texture(uSource, p + vec2(-uTexel.x, -uTexel.y)).rgb));
-      float tc = lumaLinear(toLinear(texture(uSource, p + vec2(0.0, -uTexel.y)).rgb));
-      float tr = lumaLinear(toLinear(texture(uSource, p + vec2(uTexel.x, -uTexel.y)).rgb));
-      float ml = lumaLinear(toLinear(texture(uSource, p + vec2(-uTexel.x, 0.0)).rgb));
-      float mr = lumaLinear(toLinear(texture(uSource, p + vec2(uTexel.x, 0.0)).rgb));
-      float bl = lumaLinear(toLinear(texture(uSource, p + vec2(-uTexel.x, uTexel.y)).rgb));
-      float bc = lumaLinear(toLinear(texture(uSource, p + vec2(0.0, uTexel.y)).rgb));
-      float br = lumaLinear(toLinear(texture(uSource, p + vec2(uTexel.x, uTexel.y)).rgb));
-
-      float gx = (-tl - 2.0 * ml - bl + tr + 2.0 * mr + br) * 0.25;
-      float gy = (-tl - 2.0 * tc - tr + bl + 2.0 * bc + br) * 0.25;
-
-      float w = (dx == 0 && dy == 0) ? 0.25 : 0.09375;
-      jxx += gx * gx * w;
-      jxy += gx * gy * w;
-      jyy += gy * gy * w;
-    }
-  }
-
-  // Minor eigenvector tangent direction: theta = 0.5 * atan(2*Jxy, Jxx - Jyy) + pi/2
-  float angle = 0.5 * atan(2.0 * jxy, jxx - jyy) + 1.5707963;
-  vec2 tangent = vec2(cos(angle), sin(angle));
-
-  float trace = jxx + jyy;
-  float det = jxx * jyy - jxy * jxy;
-  float disc = sqrt(max(0.0, trace * trace * 0.25 - det));
-  float l1 = trace * 0.5 + disc;
-  float l2 = trace * 0.5 - disc;
-  float coherence = (l1 + l2) > 1e-6 ? clamp((l1 - l2) / (l1 + l2 + 1e-6), 0.0, 1.0) : 0.0;
-
-  // Store linear luminance in .a for downstream passes
-  float origLum = lumaLinear(toLinear(texture(uSource, vUv).rgb));
-  fragColor = vec4(tangent * 0.5 + 0.5, coherence, clamp(origLum, 0.0, 1.0));
-}
-`;
-
-// Pass 1B: Oriented Anisotropic Kuwahara + Tangent Color-Shape Simplification (Linear Space)
-const PASS1B_STROKE_FRAG = `#version 300 es
-precision highp float;
-in vec2 vUv;
-uniform sampler2D uSource;
-uniform sampler2D uTensor;
-uniform vec2 uTexel;
-uniform float uEffectiveRadius;
-uniform float uEdgeThreshold;
-uniform float uAnisotropy;
-out vec4 fragColor;
-
-vec3 toLinear(vec3 srgb) {
-  return pow(max(srgb, vec3(0.0)), vec3(2.2));
+vec3 srgbToLinear(vec3 c) {
+  vec3 cl = clamp(c, 0.0, 1.0);
+  vec3 low = cl / 12.92;
+  vec3 high = pow(max((cl + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
+  return mix(low, high, step(vec3(0.04045), cl));
 }
 
-vec3 toSRGB(vec3 linear) {
-  return pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2));
-}
-
-float lumaLinear(vec3 c) {
-  return dot(c, vec3(0.2126, 0.7152, 0.0722));
-}
-
-void main() {
-  vec3 centerLin = toLinear(texture(uSource, vUv).rgb);
-  vec4 tData = texture(uTensor, vUv);
-  vec2 tangent = normalize(tData.rg * 2.0 - 1.0 + vec2(1e-4));
-  vec2 normal = vec2(-tangent.y, tangent.x);
-  float coh = tData.b;
-
-  float r = clamp(uEffectiveRadius, 1.2, 11.0);
-  // Elliptical kernel stretched along brush tangent
-  float majorScale = 1.0 + uAnisotropy * (0.45 + 0.85 * coh);
-  float minorScale = max(0.45, 1.0 - uAnisotropy * 0.42 * coh);
-
-  // 1) Oriented 4-sector minimum-variance Kuwahara (clean painterly flat washes)
-  vec3 bestColor = centerLin;
-  float bestVar = 1e9;
-
-  for (int q = 0; q < 4; q++) {
-    float sx = (q == 0 || q == 2) ? -1.0 : 1.0;
-    float sy = (q < 2) ? -1.0 : 1.0;
-
-    vec3 sumC = vec3(0.0);
-    float sumL = 0.0;
-    float sumL2 = 0.0;
-    float count = 0.0;
-
-    for (int i = 0; i <= 2; i++) {
-      for (int j = 0; j <= 2; j++) {
-        float u = (float(i) / 2.0) * sx * r * 0.55 * majorScale;
-        float v = (float(j) / 2.0) * sy * r * 0.55 * minorScale;
-        vec2 offset = (tangent * u + normal * v) * uTexel;
-        vec2 sUv = clamp(vUv + offset, vec2(0.001), vec2(0.999));
-        vec3 sLin = toLinear(texture(uSource, sUv).rgb);
-        float l = lumaLinear(sLin);
-        sumC += sLin;
-        sumL += l;
-        sumL2 += l * l;
-        count += 1.0;
-      }
-    }
-
-    vec3 meanC = sumC / count;
-    float meanL = sumL / count;
-    float variance = max(0.0, sumL2 / count - meanL * meanL);
-    if (variance < bestVar) {
-      bestVar = variance;
-      bestColor = meanC;
-    }
-  }
-
-  // 2) Edge-gated elliptical bilateral wash smoothing along tangent
-  vec3 smoothSum = centerLin;
-  float weightSum = 1.0;
-  float rangeSigma2 = max(0.002, uEdgeThreshold * uEdgeThreshold * 2.0);
-  float stepR = r * 0.28;
-
-  for (int iy = -2; iy <= 2; iy++) {
-    for (int ix = -3; ix <= 3; ix++) {
-      if (ix == 0 && iy == 0) continue;
-      float u = float(ix) * stepR * majorScale;
-      float v = float(iy) * stepR * minorScale;
-      vec2 offset = (tangent * u + normal * v) * uTexel;
-      vec2 sUv = clamp(vUv + offset, vec2(0.001), vec2(0.999));
-      vec3 sLin = toLinear(texture(uSource, sUv).rgb);
-
-      vec3 dc = sLin - centerLin;
-      float colorDist2 = dot(dc, dc);
-      float spatialW = exp(-float(ix * ix + iy * iy) / 10.0);
-      float rangeW = exp(-colorDist2 / rangeSigma2);
-      float w = spatialW * rangeW;
-
-      smoothSum += sLin * w;
-      weightSum += w;
-    }
-  }
-
-  vec3 bilateralLin = smoothSum / max(weightSum, 1e-4);
-
-  // Combine directional bilateral wash with crisp Kuwahara brush planes
-  float kuwaharaBlend = clamp(0.32 + (1.0 - uEdgeThreshold * 2.2) * 0.25, 0.22, 0.56);
-  vec3 washLin = mix(bilateralLin, bestColor, kuwaharaBlend);
-
-  fragColor = vec4(toSRGB(clamp(washLin, 0.0, 1.0)), 1.0);
-}
-`;
-
-// Pass 2: fBm Domain Warping + Wet-Edge Synthesis + Highlight Margin (Linear Space)
-const PASS2_WARP_WETEDGE_FRAG = `#version 300 es
-precision highp float;
-in vec2 vUv;
-uniform sampler2D uWash;
-uniform sampler2D uTensor;
-uniform vec2 uTexel;
-uniform vec2 uResolution;
-uniform float uWarpDispPx;
-uniform float uWarpNoiseScale;
-uniform float uWetEdgeStrength;
-uniform float uHighlightClip;
-uniform float uWashTransparency;
-out vec4 fragColor;
-
-vec3 toLinear(vec3 srgb) {
-  return pow(max(srgb, vec3(0.0)), vec3(2.2));
-}
-
-vec3 toSRGB(vec3 linear) {
-  return pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2));
-}
-
-float lumaLinear(vec3 c) {
-  return dot(c, vec3(0.2126, 0.7152, 0.0722));
-}
-
-float hash21(vec2 p) {
-  p = fract(p * vec2(127.1, 311.7));
-  p += dot(p, p + 34.23);
-  return fract(p.x * p.y);
-}
-
-float valueNoise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  return mix(
-    mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
-    mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
-    f.y
-  );
-}
-
-float fbm3(vec2 p) {
-  float v = 0.0;
-  float amp = 0.5;
-  for (int i = 0; i < 3; i++) {
-    v += amp * valueNoise(p);
-    p *= 2.03;
-    amp *= 0.5;
-  }
-  return v;
-}
-
-void main() {
-  vec2 aspectUv = vUv * (uResolution / min(uResolution.x, uResolution.y));
-  float noiseScale = max(10.0, uWarpNoiseScale * 0.35);
-
-  float nx = fbm3(aspectUv * noiseScale + vec2(1.7, 9.2));
-  float ny = fbm3(aspectUv * noiseScale + vec2(8.3, 2.8));
-  vec2 disp = (vec2(nx, ny) * 2.0 - 1.0) * (uWarpDispPx * uTexel);
-
-  vec2 warpedUV = clamp(vUv + disp, vec2(0.001), vec2(0.999));
-  vec3 colorWash = toLinear(texture(uWash, warpedUV).rgb);
-
-  // Gaussian-like blur sigma ~2.0px for authentic drying edge pigment pooling
-  vec3 blurWash = vec3(0.0);
-  float bWeight = 0.0;
-  for (int dy = -2; dy <= 2; dy++) {
-    for (int dx = -2; dx <= 2; dx++) {
-      float w = exp(-float(dx * dx + dy * dy) / 4.0);
-      vec2 sUv = clamp(warpedUV + vec2(float(dx), float(dy)) * uTexel * 1.4, vec2(0.001), vec2(0.999));
-      blurWash += toLinear(texture(uWash, sUv).rgb) * w;
-      bWeight += w;
-    }
-  }
-  blurWash /= bWeight;
-
-  float lumC = lumaLinear(colorWash);
-  float lumB = lumaLinear(blurWash);
-  // Pooling occurs right inside darker edges next to lighter areas
-  float edgeMask = clamp(abs(lumB - lumC) * 7.5 + max(0.0, lumB - lumC) * 6.0, 0.0, 1.0);
-
-  // Black point anchor: keep bottom 10% shadow areas rich without muddy lift
-  float origLum = texture(uTensor, vUv).a;
-  float shadowAnchor = smoothstep(0.02, 0.18, origLum);
-
-  colorWash = mix(
-    colorWash,
-    colorWash * vec3(0.82, 0.80, 0.78),
-    edgeMask * uWetEdgeStrength * shadowAnchor
-  );
-
-  // Gentle paper wash transparency lift (anchored cleanly away from deep blacks)
-  vec3 paperWhiteLin = toLinear(vec3(250.0 / 255.0, 249.0 / 255.0, 247.0 / 255.0));
-  colorWash = mix(colorWash, paperWhiteLin, uWashTransparency * shadowAnchor);
-
-  // Paper highlight margin reservation above highlightClip
-  float hlMask = smoothstep(uHighlightClip - 0.06, uHighlightClip + 0.02, lumC);
-  colorWash = mix(colorWash, paperWhiteLin, hlMask * 0.65);
-
-  fragColor = vec4(toSRGB(clamp(colorWash, 0.0, 1.0)), 1.0);
-}
-`;
-
-// Pass 3: DoG Ink Lines + Mode Saturation/Contrast + 3D LUT Warmth-Preserving Palette Remap + Dark Wash Relief
-const PASS3_INK_PALETTE_FRAG = `#version 300 es
-precision highp float;
-precision highp sampler3D;
-in vec2 vUv;
-uniform sampler2D uWetWash;
-uniform sampler2D uTensor;
-uniform sampler3D uGamutLut;
-uniform vec2 uTexel;
-uniform float uInkLineStrength;
-uniform float uSatBoost;
-uniform float uContrastBoost;
-uniform float uPaletteBlend;
-uniform float uReplaceDarkWash;
-out vec4 fragColor;
-
-vec3 toLinear(vec3 srgb) {
-  return pow(max(srgb, vec3(0.0)), vec3(2.2));
-}
-
-vec3 toSRGB(vec3 linear) {
-  return pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2));
+vec3 linearToSrgb(vec3 c) {
+  vec3 cl = clamp(c, 0.0, 1.0);
+  vec3 low = cl * 12.92;
+  vec3 high = 1.055 * pow(max(cl, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+  return mix(low, high, step(vec3(0.0031308), cl));
 }
 
 float lumaLinear(vec3 c) {
@@ -335,341 +134,67 @@ float lumaSrgb(vec3 c) {
   return dot(c, vec3(0.299, 0.587, 0.114));
 }
 
-void main() {
-  vec3 washLin = toLinear(texture(uWetWash, vUv).rgb);
+vec3 linearToOklab(vec3 c) {
+  float l = 0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b;
+  float m = 0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b;
+  float s = 0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b;
 
-  // Mode Contrast & Saturation in Linear space
-  float lum = lumaLinear(washLin);
-  vec3 satCol = mix(vec3(lum), washLin, uSatBoost);
-  vec3 midGray = vec3(0.214); // 0.5 sRGB in Linear
-  vec3 gradedLin = clamp((satCol - midGray) * uContrastBoost + midGray, 0.0, 1.0);
+  float l_ = safePow(l, 1.0 / 3.0);
+  float m_ = safePow(m, 1.0 / 3.0);
+  float s_ = safePow(s, 1.0 / 3.0);
 
-  // Dark Wash Replacement (Section 3.2): lift L < 0.25 shadows to translucent mid-wash (0.30..0.38)
-  vec3 colSrgb = toSRGB(gradedLin);
-  if (uReplaceDarkWash > 0.5) {
-    float sLum = lumaSrgb(colSrgb);
-    if (sLum < 0.28) {
-      float darkMask = 1.0 - smoothstep(0.14, 0.28, sLum);
-      float targetLum = mix(0.32, 0.39, clamp(sLum / 0.28, 0.0, 1.0));
-      vec3 safeCol = max(colSrgb, vec3(0.055));
-      float safeLum = max(0.055, lumaSrgb(safeCol));
-      vec3 lifted = clamp(safeCol * (targetLum / safeLum), 0.0, 0.94);
-      colSrgb = mix(colSrgb, lifted, darkMask * 0.92);
-      gradedLin = toLinear(colSrgb);
-    }
-  }
-
-  // Palette 3D LUT lookup: convert Linear -> sRGB for LUT lookup, then back to Linear!
-  vec3 lutCoord = (colSrgb * 15.0 + 0.5) / 16.0;
-  vec4 lutSample = texture(uGamutLut, lutCoord);
-  vec3 mappedLin = toLinear(lutSample.rgb);
-  float granulation = lutSample.a * uPaletteBlend;
-
-  vec3 coloredLin = mix(gradedLin, mappedLin, uPaletteBlend);
-
-  // Keep mapped shadow wash light and translucent when dark wash relief is active
-  if (uReplaceDarkWash > 0.5) {
-    vec3 outSrgb = toSRGB(coloredLin);
-    float outLum = lumaSrgb(outSrgb);
-    if (outLum < 0.31) {
-      float floorMask = 1.0 - smoothstep(0.16, 0.31, outLum);
-      float targetOutLum = mix(0.31, 0.38, clamp(outLum / 0.31, 0.0, 1.0));
-      vec3 safeOut = max(outSrgb, vec3(0.06));
-      float safeOutLum = max(0.06, lumaSrgb(safeOut));
-      vec3 floored = clamp(safeOut * (targetOutLum / safeOutLum), 0.0, 0.94);
-      coloredLin = toLinear(mix(outSrgb, floored, floorMask * 0.90));
-    }
-  }
-
-  // Difference of Gaussians (sigma1=0.8, sigma2=1.8) on original luminance for clean ink/sketch contours
-  if (uInkLineStrength > 0.01) {
-    float g1 = 0.0;
-    float w1 = 0.0;
-    float g2 = 0.0;
-    float w2 = 0.0;
-
-    for (int dy = -2; dy <= 2; dy++) {
-      for (int dx = -2; dx <= 2; dx++) {
-        float d2 = float(dx * dx + dy * dy);
-        vec2 sUv = clamp(vUv + vec2(float(dx), float(dy)) * uTexel, vec2(0.001), vec2(0.999));
-        float l = texture(uTensor, sUv).a;
-        float k1 = exp(-d2 / (2.0 * 0.8 * 0.8));
-        float k2 = exp(-d2 / (2.0 * 1.8 * 1.8));
-        g1 += l * k1; w1 += k1;
-        g2 += l * k2; w2 += k2;
-      }
-    }
-
-    float dog = (g2 / w2) - (g1 / w1);
-    float inkMask = smoothstep(0.014, 0.055, dog) * uInkLineStrength;
-    vec3 inkLin = toLinear(vec3(0.14, 0.12, 0.11));
-    coloredLin = mix(coloredLin, coloredLin * inkLin * 2.2, clamp(inkMask * 0.85, 0.0, 0.88));
-  }
-
-  fragColor = vec4(toSRGB(clamp(coloredLin, 0.0, 1.0)), clamp(granulation, 0.0, 1.0));
-}
-`;
-
-// Pass 4: Luminance-Only Paper Tooth Multiply + Final Linear -> sRGB
-const PASS4_PAPER_FRAG = `#version 300 es
-precision highp float;
-in vec2 vUv;
-uniform sampler2D uColored;
-uniform sampler2D uTensor;
-uniform vec2 uResolution;
-uniform float uPaperStrength;
-out vec4 fragColor;
-
-vec3 toLinear(vec3 srgb) {
-  return pow(max(srgb, vec3(0.0)), vec3(2.2));
-}
-
-vec3 toSRGB(vec3 linear) {
-  return pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2));
-}
-
-float hash21(vec2 p) {
-  p = fract(p * vec2(234.34, 435.345));
-  p += dot(p, p + 34.23);
-  return fract(p.x * p.y);
-}
-
-float noise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  return mix(
-    mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
-    mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
-    f.y
+  return vec3(
+    0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+    1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+    0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
   );
 }
 
-float paperHeight(vec2 px) {
-  float coarse = noise(px * 0.16);
-  float medium = noise(px * 0.45 + vec2(13.7, 7.3));
-  float grain = noise(px * 1.15 + vec2(29.1, 41.9));
-  return clamp(coarse * 0.45 + medium * 0.35 + grain * 0.20, 0.0, 1.0);
+vec3 oklabToLinear(vec3 lab) {
+  float l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
+  float m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
+  float s_ = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z;
+
+  float l = l_ * l_ * l_;
+  float m = m_ * m_ * m_;
+  float s = s_ * s_ * s_;
+
+  return clamp(vec3(
+    +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+    -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+  ), 0.0, 1.0);
 }
 
-void main() {
-  vec4 colSample = texture(uColored, vUv);
-  vec3 colorLin = toLinear(colSample.rgb);
-  float granulation = colSample.a;
-  float origLum = texture(uTensor, vUv).a;
-
-  // Black point anchor so shadows remain deep and crisp
-  float shadowAnchor = smoothstep(0.02, 0.18, origLum);
-
-  float h = paperHeight(vUv * uResolution);
-  // Luminance-only multiply (Section 1.2): scale H cleanly in [0.58..1.04] so paper stays bright and temperature-pure
-  float effectivePaper = uPaperStrength * (1.0 + granulation * 0.35) * shadowAnchor;
-  float paperFactor = mix(1.0, 0.62 + 0.40 * h, clamp(effectivePaper, 0.0, 0.42));
-
-  vec3 finalLin = clamp(colorLin * paperFactor, 0.0, 1.0);
-  fragColor = vec4(toSRGB(finalLin), 1.0);
-}
-`;
-
-// Sketch Pass S1: Separable Horizontal Gaussian Blurs (sigma, 1.6*sigma, 2.3*sigma) on Pass 1 Wash Luminance
-const PASS_SKETCH_BLUR_H_FRAG = `#version 300 es
-precision highp float;
-in vec2 vUv;
-uniform sampler2D uWash;
-uniform vec2 uTexel;
-uniform float uSigma;
-out vec4 fragColor;
-
-float lumaSrgb(vec3 c) {
-  return dot(c, vec3(0.299, 0.587, 0.114));
-}
-
-void main() {
-  float s1 = max(0.85, uSigma);
-  float s2 = s1 * 1.6;
-  float s3 = s1 * 2.35;
-  float stepPx = max(1.0, s1 * 0.42);
-
-  float sum1 = 0.0, w1 = 0.0;
-  float sum2 = 0.0, w2 = 0.0;
-  float sum3 = 0.0, w3 = 0.0;
-
-  for (int i = -6; i <= 6; i++) {
-    float dx = float(i) * stepPx;
-    vec2 sUv = clamp(vUv + vec2(dx * uTexel.x, 0.0), vec2(0.001), vec2(0.999));
-    float l = lumaSrgb(texture(uWash, sUv).rgb);
-
-    float k1 = exp(-(dx * dx) / (2.0 * s1 * s1));
-    float k2 = exp(-(dx * dx) / (2.0 * s2 * s2));
-    float k3 = exp(-(dx * dx) / (2.0 * s3 * s3));
-
-    sum1 += l * k1; w1 += k1;
-    sum2 += l * k2; w2 += k2;
-    sum3 += l * k3; w3 += k3;
+vec4 sampleSafe(sampler2D tex, vec2 uv, vec2 texSize, float hasLinear) {
+  vec2 clampedUv = clamp(uv, vec2(0.0005), vec2(0.9995));
+  if (hasLinear > 0.5) {
+    return texture(tex, clampedUv);
   }
-
-  fragColor = vec4(sum1 / w1, sum2 / w2, sum3 / w3, 1.0);
-}
-`;
-
-// Sketch Pass S2: Separable Vertical Gaussian Blurs finishing G_sigma, G_ksigma, and Shadow Field
-const PASS_SKETCH_BLUR_V_FRAG = `#version 300 es
-precision highp float;
-in vec2 vUv;
-uniform sampler2D uSketchH;
-uniform vec2 uTexel;
-uniform float uSigma;
-out vec4 fragColor;
-
-void main() {
-  float s1 = max(0.85, uSigma);
-  float s2 = s1 * 1.6;
-  float s3 = s1 * 2.35;
-  float stepPx = max(1.0, s1 * 0.42);
-
-  float sum1 = 0.0, w1 = 0.0;
-  float sum2 = 0.0, w2 = 0.0;
-  float sum3 = 0.0, w3 = 0.0;
-
-  for (int i = -6; i <= 6; i++) {
-    float dy = float(i) * stepPx;
-    vec2 sUv = clamp(vUv + vec2(0.0, dy * uTexel.y), vec2(0.001), vec2(0.999));
-    vec3 s = texture(uSketchH, sUv).rgb;
-
-    float k1 = exp(-(dy * dy) / (2.0 * s1 * s1));
-    float k2 = exp(-(dy * dy) / (2.0 * s2 * s2));
-    float k3 = exp(-(dy * dy) / (2.0 * s3 * s3));
-
-    sum1 += s.r * k1; w1 += k1;
-    sum2 += s.g * k2; w2 += k2;
-    sum3 += s.b * k3; w3 += k3;
-  }
-
-  fragColor = vec4(sum1 / w1, sum2 / w2, sum3 / w3, 1.0);
-}
-`;
-
-// Sketch Pass S3: XDoG Soft Threshold + Tensor Coherence + Shadow Boundary + Graphite Paper Tooth
-const PASS_SKETCH_XDOG_FRAG = `#version 300 es
-precision highp float;
-in vec2 vUv;
-uniform sampler2D uSketchBlur;
-uniform sampler2D uTensor;
-uniform vec2 uTexel;
-uniform vec2 uResolution;
-uniform float uSharpness;
-uniform float uThreshold;
-uniform float uWeight;
-uniform float uHighlightSuppress;
-uniform float uCoherenceBoost;
-uniform float uShadowBoundary;
-uniform float uPencilTexture;
-out vec4 fragColor;
-
-float hash21(vec2 p) {
-  p = fract(p * vec2(234.34, 435.345));
-  p += dot(p, p + 34.23);
-  return fract(p.x * p.y);
+  vec2 tc = clampedUv * texSize - 0.5;
+  vec2 f = fract(tc);
+  vec2 base = floor(tc);
+  vec2 halfTexel = 0.5 / texSize;
+  vec2 maxUv = vec2(1.0) - halfTexel;
+  vec2 uv00 = clamp((base + vec2(0.5, 0.5)) / texSize, halfTexel, maxUv);
+  vec2 uv10 = clamp((base + vec2(1.5, 0.5)) / texSize, halfTexel, maxUv);
+  vec2 uv01 = clamp((base + vec2(0.5, 1.5)) / texSize, halfTexel, maxUv);
+  vec2 uv11 = clamp((base + vec2(1.5, 1.5)) / texSize, halfTexel, maxUv);
+  vec4 c00 = texture(tex, uv00);
+  vec4 c10 = texture(tex, uv10);
+  vec4 c01 = texture(tex, uv01);
+  vec4 c11 = texture(tex, uv11);
+  return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
-float noise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  return mix(
-    mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
-    mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
-    f.y
-  );
+vec2 encodeTangent(vec2 t, float isSignedFbo) {
+  return isSignedFbo > 0.5 ? t : t * 0.5 + 0.5;
 }
 
-float paperHeight(vec2 px) {
-  float coarse = noise(px * 0.16);
-  float medium = noise(px * 0.45 + vec2(13.7, 7.3));
-  float grain = noise(px * 1.15 + vec2(29.1, 41.9));
-  return clamp(coarse * 0.45 + medium * 0.35 + grain * 0.20, 0.0, 1.0);
+vec2 decodeTangent(vec2 raw, float isSignedFbo) {
+  vec2 v = isSignedFbo > 0.5 ? raw : raw * 2.0 - 1.0;
+  return safeNormalize2(v);
 }
-
-int tonalZone3(float lum) {
-  if (lum >= 0.68) return 2;
-  if (lum >= 0.36) return 1;
-  return 0;
-}
-
-void main() {
-  vec3 blurSample = texture(uSketchBlur, vUv).rgb;
-  float g1 = blurSample.r;
-  float g2 = blurSample.g;
-  float valSmooth = blurSample.b;
-
-  float coherence = texture(uTensor, vUv).b;
-
-  // Winnemoller XDoG centered in flat-invariant contrast form: 1 + p*(G1 - 0.992*G2)
-  float xdog = 1.0 + uSharpness * (g1 - 0.992 * g2);
-
-  float stroke = 0.0;
-  if (xdog < uThreshold) {
-    stroke = clamp(-tanh(5.8 * (xdog - uThreshold)), 0.0, 1.0);
-  }
-
-  // Suppress sky cloud wisps / subtle skin sheen while boosting coherent contours
-  float hlFactor = 1.0 - uHighlightSuppress * smoothstep(0.66, 0.90, g2);
-  float cohFactor = mix(1.0, 0.38 + 0.85 * coherence, uCoherenceBoost);
-
-  stroke = clamp(stroke * hlFactor * cohFactor * uWeight, 0.0, 1.0);
-
-  // Step 3: 3-stage tonal shadow boundary dashed guide
-  float guideAlpha = 0.0;
-  if (uShadowBoundary > 0.5) {
-    int zC = tonalZone3(valSmooth);
-    float off = 1.5;
-    int zL = tonalZone3(texture(uSketchBlur, clamp(vUv + vec2(-off * uTexel.x, 0.0), vec2(0.001), vec2(0.999))).b);
-    int zR = tonalZone3(texture(uSketchBlur, clamp(vUv + vec2(off * uTexel.x, 0.0), vec2(0.001), vec2(0.999))).b);
-    int zU = tonalZone3(texture(uSketchBlur, clamp(vUv + vec2(0.0, -off * uTexel.y), vec2(0.001), vec2(0.999))).b);
-    int zD = tonalZone3(texture(uSketchBlur, clamp(vUv + vec2(0.0, off * uTexel.y), vec2(0.001), vec2(0.999))).b);
-
-    if (zC != zL || zC != zR || zC != zU || zC != zD) {
-      float dash = smoothstep(0.30, 0.45, fract((gl_FragCoord.x + gl_FragCoord.y) * 0.09));
-      guideAlpha = dash * 0.27;
-    }
-  }
-
-  if (uPencilTexture > 0.5) {
-    vec3 paperTone = vec3(250.0 / 255.0, 249.0 / 255.0, 247.0 / 255.0);
-    vec3 graphiteColor = vec3(58.0 / 255.0, 61.0 / 255.0, 66.0 / 255.0);
-    float h = paperHeight(vUv * uResolution);
-    float toothMask = mix(0.46, 1.05, smoothstep(0.16, 0.84, h));
-    float alpha = clamp(max(stroke * toothMask, guideAlpha * 0.88), 0.0, 0.94);
-    fragColor = vec4(mix(paperTone, graphiteColor, alpha), 1.0);
-  } else {
-    vec3 paperTone = vec3(1.0);
-    vec3 cleanInk = vec3(28.0 / 255.0, 30.0 / 255.0, 34.0 / 255.0);
-    float alpha = clamp(max(stroke, guideAlpha), 0.0, 0.96);
-    fragColor = vec4(mix(paperTone, cleanInk, alpha), 1.0);
-  }
-}
-`;
-
-// Pass 5: Waterproof Pigment Liner Contours (0.1 / 0.3 / 0.5) + 2-Tier 45deg / +-45deg Cross-Hatching
-const PASS5_PIGMENT_LINER_FRAG = `#version 300 es
-precision highp float;
-in vec2 vUv;
-uniform sampler2D uWatercolor;
-uniform sampler2D uWetWash;
-uniform sampler2D uSketchBlur;
-uniform sampler2D uTensor;
-uniform vec2 uTexel;
-uniform vec2 uResolution;
-uniform float uSharpness;
-uniform float uThreshold;
-uniform float uHighlightSuppress;
-uniform float uCoherenceBoost;
-uniform float uNibRadiusPx;
-uniform float uEnableHatching;
-uniform float uHatchFreq;
-uniform float uHatchDuty;
-uniform float uSheetMode;
-out vec4 fragColor;
 
 float hash21(vec2 p) {
   p = fract(p * vec2(127.1, 311.7));
@@ -695,72 +220,827 @@ float fbm2(vec2 p) {
   return v;
 }
 
-float evalRawEdge(vec2 uv) {
-  vec3 blurSample = texture(uSketchBlur, uv).rgb;
-  float xdog = 1.0 + uSharpness * (blurSample.r - 0.992 * blurSample.g);
-  float stroke = 0.0;
-  if (xdog < uThreshold) {
-    stroke = clamp(-tanh(6.2 * (xdog - uThreshold)), 0.0, 1.0);
+float fbm3(vec2 p) {
+  float v = 0.0;
+  float amp = 0.5;
+  for (int i = 0; i < 3; i++) {
+    v += amp * valueNoise(p);
+    p *= 2.03;
+    amp *= 0.5;
   }
-  float hlFactor = 1.0 - uHighlightSuppress * smoothstep(0.68, 0.92, blurSample.g);
-  float coh = texture(uTensor, uv).b;
-  float cohFactor = mix(1.0, 0.42 + 0.85 * coh, uCoherenceBoost);
-  return clamp(stroke * hlFactor * cohFactor, 0.0, 1.0);
+  return v;
+}
+
+float paperHeight(vec2 normPx) {
+  float coarse = valueNoise(normPx * 0.16);
+  float medium = valueNoise(normPx * 0.45 + vec2(13.7, 7.3));
+  float grain = valueNoise(normPx * 1.15 + vec2(29.1, 41.9));
+  return clamp(coarse * 0.45 + medium * 0.35 + grain * 0.20, 0.0, 1.0);
+}
+
+float tpdfDither(vec2 fragCoord) {
+  float r1 = hash21(fragCoord);
+  float r2 = hash21(fragCoord + vec2(17.13, 31.79));
+  return ((r1 + r2) - 1.0) * (0.5 / 255.0);
+}
+`;
+
+// Pass 1A-0: Scharr Structure Tensor in Linear / Oklab space
+const PASS_ETF_INIT_FRAG = `${GLSL_PRELUDE}
+in vec2 vUv;
+uniform sampler2D uSource;
+uniform vec2 uTexel;
+uniform float uIsSignedFbo;
+out vec4 fragColor;
+
+float readOklabL(vec2 uv) {
+  vec3 lin = srgbToLinear(texture(uSource, clamp(uv, vec2(0.0005), vec2(0.9995))).rgb);
+  return linearToOklab(lin).x;
 }
 
 void main() {
-  // 1) Morphological dilation of XDoG structural lines matched to 0.1 / 0.3 / 0.5 nib width
-  float contourMask = 0.0;
+  // 3x3 Scharr gradient on Oklab lightness (rotational symmetry & superior edge angle accuracy)
+  float tl = readOklabL(vUv + vec2(-uTexel.x, -uTexel.y));
+  float tc = readOklabL(vUv + vec2(0.0, -uTexel.y));
+  float tr = readOklabL(vUv + vec2(uTexel.x, -uTexel.y));
+  float ml = readOklabL(vUv + vec2(-uTexel.x, 0.0));
+  float mc = readOklabL(vUv);
+  float mr = readOklabL(vUv + vec2(uTexel.x, 0.0));
+  float bl = readOklabL(vUv + vec2(-uTexel.x, uTexel.y));
+  float bc = readOklabL(vUv + vec2(0.0, uTexel.y));
+  float br = readOklabL(vUv + vec2(uTexel.x, uTexel.y));
+
+  float gx = (-3.0 * tl - 10.0 * ml - 3.0 * bl + 3.0 * tr + 10.0 * mr + 3.0 * br) / 32.0;
+  float gy = (-3.0 * tl - 10.0 * tc - 3.0 * tr + 3.0 * bl + 10.0 * bc + 3.0 * br) / 32.0;
+
+  float jxx = gx * gx;
+  float jxy = gx * gy;
+  float jyy = gy * gy;
+
+  float trace = jxx + jyy;
+  float angle = trace > 1e-7 ? (0.5 * atan(2.0 * jxy, jxx - jyy) + 1.5707963) : 0.0;
+  vec2 tangent = trace > 1e-7 ? safeNormalize2(vec2(cos(angle), sin(angle))) : vec2(1.0, 0.0);
+
+  // Local edge magnitude for ETF smoothing weighting + coherence
+  float gradMag = clamp(sqrt(trace) * 3.5, 0.0, 1.0);
+  fragColor = vec4(encodeTangent(tangent, uIsSignedFbo), gradMag, clamp(mc, 0.0, 1.0));
+}
+`;
+
+// Pass 1A-1: Edge Tangent Flow (ETF) Smoothing (magnitude + directional sign-aligned kernel)
+const PASS_ETF_SMOOTH_FRAG = `${GLSL_PRELUDE}
+in vec2 vUv;
+uniform sampler2D uEtf;
+uniform vec2 uTexel;
+uniform vec2 uTexSize;
+uniform float uHasLinear;
+uniform float uIsSignedFbo;
+uniform float uRadiusPx;
+out vec4 fragColor;
+
+void main() {
+  vec4 center = sampleSafe(uEtf, vUv, uTexSize, uHasLinear);
+  vec2 tC = decodeTangent(center.rg, uIsSignedFbo);
+  float magC = center.b;
+  float origL = center.a;
+
+  vec2 sumT = tC * (magC + 0.02);
+  float weightSum = magC + 0.02;
+  float magAcc = magC;
+  float magWeight = 1.0;
+
+  float stepPx = max(1.0, uRadiusPx * 0.45);
   for (int dy = -2; dy <= 2; dy++) {
     for (int dx = -2; dx <= 2; dx++) {
-      float dist = length(vec2(float(dx), float(dy)));
-      float falloff = smoothstep(uNibRadiusPx + 0.65, max(0.0, uNibRadiusPx - 0.55), dist);
-      if (falloff <= 0.001) continue;
-      vec2 sUv = clamp(vUv + vec2(float(dx), float(dy)) * uTexel, vec2(0.001), vec2(0.999));
-      float e = evalRawEdge(sUv);
-      contourMask = max(contourMask, e * falloff);
+      if (dx == 0 && dy == 0) continue;
+      vec2 offset = vec2(float(dx), float(dy)) * stepPx * uTexel;
+      vec4 s = sampleSafe(uEtf, vUv + offset, uTexSize, uHasLinear);
+      vec2 tS = decodeTangent(s.rg, uIsSignedFbo);
+      float magS = s.b;
+
+      // Sign-invariant alignment factor (Kang et al. ETF)
+      float d = dot(tC, tS);
+      float signFlip = d >= 0.0 ? 1.0 : -1.0;
+      float wDir = abs(d);
+      float wMag = clamp(1.0 + (magS - magC) * 1.6, 0.15, 2.0);
+      float wSpatial = exp(-float(dx * dx + dy * dy) / 4.5);
+      float w = wSpatial * wDir * wMag;
+
+      sumT += tS * signFlip * w;
+      weightSum += w;
+      magAcc += magS * wSpatial;
+      magWeight += wSpatial;
     }
   }
-  contourMask = smoothstep(0.14, 0.56, contourMask);
 
-  // 2) 2-Tier Diagonal Pen Cross-Hatching in true dark shadow regions (L < 0.28 & L < 0.14)
-  float hatchMask = 0.0;
-  if (uEnableHatching > 0.5) {
-    vec3 wetCol = texture(uWetWash, vUv).rgb;
-    float wetLum = dot(wetCol, vec3(0.299, 0.587, 0.114));
-    float valSmooth = texture(uSketchBlur, vUv).b;
-    float shadowLum = mix(wetLum, valSmooth, 0.45);
+  vec2 smoothedT = safeNormalize2(sumT);
+  float coh = clamp(max(magC, magAcc / max(magWeight, 1e-4)), 0.0, 1.0);
+  fragColor = vec4(encodeTangent(smoothedT, uIsSignedFbo), coh, origL);
+}
+`;
 
-    float darkMask1 = 1.0 - smoothstep(0.22, 0.29, shadowLum);
-    float darkMask2 = 1.0 - smoothstep(0.10, 0.16, shadowLum);
+// Pass 1A-2: Pyramid Downsample 1/2 + Medium Oriented Bilateral Wash (Linear RGBA16F)
+const PASS_PYRAMID_HALF_FRAG = `${GLSL_PRELUDE}
+in vec2 vUv;
+uniform sampler2D uSource;
+uniform sampler2D uEtf;
+uniform vec2 uSrcTexel;
+uniform vec2 uSrcSize;
+uniform float uHasLinear;
+uniform float uIsSignedFbo;
+uniform float uEdgeThreshold;
+uniform float uScaleFactor;
+out vec4 fragColor;
 
-    if (darkMask1 > 0.01) {
-      float normScale = 1120.0 / max(1.0, max(uResolution.x, uResolution.y));
-      vec2 baseCoord = vUv * uResolution * normScale;
+void main() {
+  // 2x2 Linear box downsample center
+  vec3 centerLin = vec3(0.0);
+  centerLin += srgbToLinear(texture(uSource, clamp(vUv + vec2(-0.5, -0.5) * uSrcTexel, vec2(0.0005), vec2(0.9995))).rgb);
+  centerLin += srgbToLinear(texture(uSource, clamp(vUv + vec2( 0.5, -0.5) * uSrcTexel, vec2(0.0005), vec2(0.9995))).rgb);
+  centerLin += srgbToLinear(texture(uSource, clamp(vUv + vec2(-0.5,  0.5) * uSrcTexel, vec2(0.0005), vec2(0.9995))).rgb);
+  centerLin += srgbToLinear(texture(uSource, clamp(vUv + vec2( 0.5,  0.5) * uSrcTexel, vec2(0.0005), vec2(0.9995))).rgb);
+  centerLin *= 0.25;
 
-      float wobble1 = (fbm2(baseCoord * 0.036 + vec2(3.1, 7.4)) - 0.5) * 2.2;
-      float gap1 = smoothstep(0.12, 0.30, fbm2(baseCoord * 0.022 + vec2(11.3, 2.9)));
-      float coord1 = (baseCoord.x + baseCoord.y + wobble1) * uHatchFreq;
-      float stripe1 = smoothstep(uHatchDuty, min(0.96, uHatchDuty + 0.16), abs(fract(coord1) - 0.5) * 2.0);
-      float hatch1 = stripe1 * darkMask1 * mix(0.65, 1.0, gap1);
+  vec4 etf = sampleSafe(uEtf, vUv, uSrcSize, uHasLinear);
+  vec2 t = decodeTangent(etf.rg, uIsSignedFbo);
+  vec2 n = vec2(-t.y, t.x);
 
-      float hatch2 = 0.0;
-      if (darkMask2 > 0.01) {
-        float wobble2 = (fbm2(baseCoord * 0.038 + vec2(19.4, 5.7)) - 0.5) * 2.2;
-        float gap2 = smoothstep(0.14, 0.34, fbm2(baseCoord * 0.024 + vec2(6.7, 15.1)));
-        float coord2 = (baseCoord.x - baseCoord.y + wobble2) * (uHatchFreq * 1.06);
-        float stripe2 = smoothstep(uHatchDuty, min(0.96, uHatchDuty + 0.16), abs(fract(coord2) - 0.5) * 2.0);
-        hatch2 = stripe2 * darkMask2 * mix(0.65, 1.0, gap2);
+  float rangeSigma2 = max(0.0025, uEdgeThreshold * uEdgeThreshold * 2.4);
+  float stepSrc = max(1.0, 1.65 * uScaleFactor);
+
+  vec3 sum = centerLin;
+  float wSum = 1.0;
+
+  for (int iy = -1; iy <= 1; iy++) {
+    for (int ix = -2; ix <= 2; ix++) {
+      if (ix == 0 && iy == 0) continue;
+      vec2 off = (t * float(ix) * stepSrc + n * float(iy) * stepSrc * 0.75) * uSrcTexel;
+      vec3 sLin = srgbToLinear(texture(uSource, clamp(vUv + off, vec2(0.0005), vec2(0.9995))).rgb);
+      vec3 dc = sLin - centerLin;
+      float wR = exp(-dot(dc, dc) / rangeSigma2);
+      float wS = exp(-float(ix * ix + iy * iy) / 4.2);
+      float w = wS * wR;
+      sum += sLin * w;
+      wSum += w;
+    }
+  }
+
+  fragColor = vec4(clamp(sum / max(wSum, 1e-4), 0.0, 1.0), 1.0);
+}
+`;
+
+// Pass 1B: Pyramid Downsample 1/4 + Coarse Oriented Kuwahara & Broad Anisotropic Abstraction (Linear RGBA16F)
+const PASS_PYRAMID_QUARTER_FRAG = `${GLSL_PRELUDE}
+in vec2 vUv;
+uniform sampler2D uHalf;
+uniform sampler2D uEtf;
+uniform vec2 uHalfTexel;
+uniform vec2 uHalfSize;
+uniform vec2 uFullSize;
+uniform float uHasLinear;
+uniform float uIsSignedFbo;
+uniform float uEffectiveRadius;
+uniform float uEdgeThreshold;
+uniform float uAnisotropy;
+out vec4 fragColor;
+
+void main() {
+  vec3 centerLin = sampleSafe(uHalf, vUv, uHalfSize, uHasLinear).rgb;
+  vec4 etf = sampleSafe(uEtf, vUv, uFullSize, uHasLinear);
+  vec2 tangent = decodeTangent(etf.rg, uIsSignedFbo);
+  vec2 normal = vec2(-tangent.y, tangent.x);
+  float coh = etf.b;
+
+  // In 1/4 buffer (which maps to 1/2 buffer via uHalfTexel), a small radius covers massive macro brush areas cleanly
+  float r = clamp(uEffectiveRadius * 0.52, 1.2, 6.2);
+  float majorScale = 1.0 + uAnisotropy * (0.45 + 0.85 * coh);
+  float minorScale = max(0.45, 1.0 - uAnisotropy * 0.42 * coh);
+
+  // 1) Oriented 4-sector minimum-variance Kuwahara in Linear space
+  vec3 bestColor = centerLin;
+  float bestVar = 1e9;
+
+  for (int q = 0; q < 4; q++) {
+    float sx = (q == 0 || q == 2) ? -1.0 : 1.0;
+    float sy = (q < 2) ? -1.0 : 1.0;
+
+    vec3 sumC = vec3(0.0);
+    float sumL = 0.0;
+    float sumL2 = 0.0;
+    float count = 0.0;
+
+    for (int i = 0; i <= 2; i++) {
+      for (int j = 0; j <= 2; j++) {
+        float u = (float(i) * 0.5) * sx * r * 0.65 * majorScale;
+        float v = (float(j) * 0.5) * sy * r * 0.65 * minorScale;
+        vec2 off = (tangent * u + normal * v) * uHalfTexel;
+        vec3 sLin = sampleSafe(uHalf, vUv + off, uHalfSize, uHasLinear).rgb;
+        float l = lumaLinear(sLin);
+        sumC += sLin;
+        sumL += l;
+        sumL2 += l * l;
+        count += 1.0;
       }
+    }
 
-      hatchMask = max(hatch1 * 0.88, hatch2 * 0.92);
+    vec3 meanC = sumC / count;
+    float meanL = sumL / count;
+    float variance = max(0.0, sumL2 / count - meanL * meanL);
+    if (variance < bestVar) {
+      bestVar = variance;
+      bestColor = meanC;
     }
   }
 
-  float inkAlpha = clamp(max(contourMask * 0.94, hatchMask * 0.90), 0.0, 0.96);
-  vec3 waterproofInk = vec3(22.0 / 255.0, 24.0 / 255.0, 26.0 / 255.0);
-  vec3 baseColor = uSheetMode > 0.5 ? vec3(1.0) : texture(uWatercolor, vUv).rgb;
-  fragColor = vec4(mix(baseColor, waterproofInk, inkAlpha), 1.0);
+  // 2) Wide elliptical bilateral smoothing on macro planes
+  vec3 smoothSum = centerLin;
+  float weightSum = 1.0;
+  float rangeSigma2 = max(0.003, uEdgeThreshold * uEdgeThreshold * 2.8);
+  float stepR = r * 0.34;
+
+  for (int iy = -2; iy <= 2; iy++) {
+    for (int ix = -2; ix <= 2; ix++) {
+      if (ix == 0 && iy == 0) continue;
+      float u = float(ix) * stepR * majorScale;
+      float v = float(iy) * stepR * minorScale;
+      vec2 off = (tangent * u + normal * v) * uHalfTexel;
+      vec3 sLin = sampleSafe(uHalf, vUv + off, uHalfSize, uHasLinear).rgb;
+      vec3 dc = sLin - centerLin;
+      float wS = exp(-float(ix * ix + iy * iy) / 6.0);
+      float wR = exp(-dot(dc, dc) / rangeSigma2);
+      float w = wS * wR;
+      smoothSum += sLin * w;
+      weightSum += w;
+    }
+  }
+
+  vec3 bilateralLin = smoothSum / max(weightSum, 1e-4);
+  float kuwaharaBlend = clamp(0.36 + (1.0 - uEdgeThreshold * 2.0) * 0.24, 0.24, 0.58);
+  vec3 coarseWash = mix(bilateralLin, bestColor, kuwaharaBlend);
+
+  fragColor = vec4(clamp(coarseWash, 0.0, 1.0), 1.0);
+}
+`;
+
+// Pass 1C: Edge-Guided Bilateral Upsample & Local-Variance Adaptive Merge -> fboFullA (Linear RGB + Oklab L in .a)
+const PASS_EDGE_UP_MERGE_FRAG = `${GLSL_PRELUDE}
+in vec2 vUv;
+uniform sampler2D uSource;
+uniform sampler2D uHalf;
+uniform sampler2D uQuarter;
+uniform sampler2D uEtf;
+uniform vec2 uFullTexel;
+uniform vec2 uFullSize;
+uniform vec2 uHalfSize;
+uniform vec2 uQuarterSize;
+uniform vec2 uQuarterTexel;
+uniform float uHasLinear;
+uniform float uDetailPreserve;
+uniform float uEdgeThreshold;
+out vec4 fragColor;
+
+void main() {
+  vec3 srcLin = srgbToLinear(texture(uSource, vUv).rgb);
+  vec3 srcLab = linearToOklab(srcLin);
+
+  // 4-tap Joint Bilateral Upsample from Quarter (1/4) guided by Full-res Oklab lightness & chroma
+  vec2 qUv = vUv;
+  vec2 qOffsets[4] = vec2[4](
+    vec2(-0.5, -0.5) * uQuarterTexel,
+    vec2( 0.5, -0.5) * uQuarterTexel,
+    vec2(-0.5,  0.5) * uQuarterTexel,
+    vec2( 0.5,  0.5) * uQuarterTexel
+  );
+
+  vec3 coarseAcc = vec3(0.0);
+  float coarseW = 0.0;
+  float guideSigma2 = max(0.0022, uEdgeThreshold * uEdgeThreshold * 0.9);
+
+  for (int i = 0; i < 4; i++) {
+    vec2 sUv = clamp(qUv + qOffsets[i], vec2(0.001), vec2(0.999));
+    vec3 cLin = sampleSafe(uQuarter, sUv, uQuarterSize, uHasLinear).rgb;
+    vec3 refLin = srgbToLinear(texture(uSource, sUv).rgb);
+    vec3 refLab = linearToOklab(refLin);
+    vec3 dLab = refLab - srcLab;
+    float d2 = dLab.x * dLab.x * 1.4 + dot(dLab.yz, dLab.yz) * 2.2;
+    float w = exp(-d2 / guideSigma2);
+    coarseAcc += cLin * w;
+    coarseW += w;
+  }
+
+  vec3 upsampledQuarter = coarseW > 1e-4
+    ? coarseAcc / coarseW
+    : sampleSafe(uQuarter, qUv, uQuarterSize, uHasLinear).rgb;
+  vec3 upsampledHalf = sampleSafe(uHalf, vUv, uHalfSize, uHasLinear).rgb;
+
+  // Local variance estimation at full-res (cross pattern) to separate broad washes from fine structure
+  float lC = srcLab.x;
+  float lL = linearToOklab(srgbToLinear(texture(uSource, clamp(vUv + vec2(-2.0, 0.0) * uFullTexel, vec2(0.0005), vec2(0.9995))).rgb)).x;
+  float lR = linearToOklab(srgbToLinear(texture(uSource, clamp(vUv + vec2( 2.0, 0.0) * uFullTexel, vec2(0.0005), vec2(0.9995))).rgb)).x;
+  float lU = linearToOklab(srgbToLinear(texture(uSource, clamp(vUv + vec2(0.0, -2.0) * uFullTexel, vec2(0.0005), vec2(0.9995))).rgb)).x;
+  float lD = linearToOklab(srgbToLinear(texture(uSource, clamp(vUv + vec2(0.0,  2.0) * uFullTexel, vec2(0.0005), vec2(0.9995))).rgb)).x;
+
+  float meanL = (lC + lL + lR + lU + lD) * 0.2;
+  float localVar = ((lC - meanL)*(lC - meanL) + (lL - meanL)*(lL - meanL) + (lR - meanL)*(lR - meanL) + (lU - meanL)*(lU - meanL) + (lD - meanL)*(lD - meanL)) * 0.2;
+
+  float coh = sampleSafe(uEtf, vUv, uFullSize, uHasLinear).b;
+  // Flat areas (sky/walls/roads) get more macro Quarter simplification; crisp edges keep Half + edge guidance
+  float flatRatio = 1.0 - smoothstep(0.0004, 0.0055, localVar);
+  float macroWeight = clamp(mix(0.32, 0.82, flatRatio) * (1.0 - coh * 0.25), 0.18, 0.86);
+  vec3 abstractedLin = mix(upsampledHalf, upsampledQuarter, macroWeight);
+
+  // Subtle detail anchor along high-contrast features based on user detail/simplification slider
+  float edgeDetail = smoothstep(0.0012, 0.012, localVar) * clamp(uDetailPreserve, 0.0, 0.45);
+  vec3 outLin = mix(abstractedLin, srcLin, edgeDetail);
+
+  float outOklabL = clamp(linearToOklab(outLin).x, 0.0, 1.0);
+  fragColor = vec4(clamp(outLin, 0.0, 1.0), outOklabL);
+}
+`;
+
+// Pass 2: fBm Domain Warp + Oklab Highlight Reserve + 2-Stage Beer-Lambert/Kubelka-Munk Wash + Backrun + Warmth-Preserving Oklab Harmonization
+const PASS_WASH_PHYSICS_FRAG = `${GLSL_PRELUDE}
+precision highp sampler3D;
+in vec2 vUv;
+uniform sampler2D uAbstract;
+uniform sampler2D uEtf;
+uniform sampler3D uGamutLut;
+uniform vec2 uTexel;
+uniform vec2 uResolution;
+uniform float uHasLinear;
+uniform float uScaleFactor;
+uniform float uWarpDispPx;
+uniform float uWarpNoiseScale;
+uniform float uWetEdgeStrength;
+uniform float uHighlightClip;
+uniform float uWashTransparency;
+uniform float uSatBoost;
+uniform float uContrastBoost;
+uniform float uPaletteBlend;
+uniform float uReplaceDarkWash;
+out vec4 fragColor;
+
+void main() {
+  vec2 normPx = vUv * (uResolution / max(uScaleFactor, 0.35));
+  vec2 aspectUv = vUv * (uResolution / min(uResolution.x, uResolution.y));
+  float noiseScale = max(10.0, uWarpNoiseScale * 0.35);
+
+  float nx = fbm3(aspectUv * noiseScale + vec2(1.7, 9.2));
+  float ny = fbm3(aspectUv * noiseScale + vec2(8.3, 2.8));
+  vec2 disp = (vec2(nx, ny) * 2.0 - 1.0) * (uWarpDispPx * uTexel);
+
+  vec2 warpedUV = clamp(vUv + disp, vec2(0.001), vec2(0.999));
+  vec3 baseLin = sampleSafe(uAbstract, warpedUV, uResolution, uHasLinear).rgb;
+
+  // Low-frequency blurred neighborhood for authentic drying Backrun / Wet-Edge pigment pooling
+  vec3 blurLin = vec3(0.0);
+  float bW = 0.0;
+  float stepBlur = max(1.0, 1.55 * uScaleFactor);
+  for (int dy = -2; dy <= 2; dy++) {
+    for (int dx = -2; dx <= 2; dx++) {
+      float w = exp(-float(dx * dx + dy * dy) / 4.2);
+      vec2 sUv = clamp(warpedUV + vec2(float(dx), float(dy)) * uTexel * stepBlur, vec2(0.001), vec2(0.999));
+      blurLin += sampleSafe(uAbstract, sUv, uResolution, uHasLinear).rgb * w;
+      bW += w;
+    }
+  }
+  blurLin /= max(bW, 1e-4);
+
+  // Mode Contrast & Saturation in Linear space
+  float lum = lumaLinear(baseLin);
+  vec3 satCol = mix(vec3(lum), baseLin, uSatBoost);
+  vec3 midGray = vec3(0.214);
+  vec3 gradedLin = clamp((satCol - midGray) * uContrastBoost + midGray, 0.0, 1.0);
+
+  // Dark wash relief when Pen + Cross-hatching is active
+  if (uReplaceDarkWash > 0.5) {
+    vec3 colSrgb = linearToSrgb(gradedLin);
+    float sLum = lumaSrgb(colSrgb);
+    if (sLum < 0.28) {
+      float darkMask = 1.0 - smoothstep(0.14, 0.28, sLum);
+      float targetLum = mix(0.32, 0.39, clamp(sLum / 0.28, 0.0, 1.0));
+      vec3 safeCol = max(colSrgb, vec3(0.055));
+      float safeLum = max(0.055, lumaSrgb(safeCol));
+      vec3 lifted = clamp(safeCol * (targetLum / safeLum), 0.0, 0.94);
+      colSrgb = mix(colSrgb, lifted, darkMask * 0.92);
+      gradedLin = srgbToLinear(colSrgb);
+    }
+  }
+
+  // Palette Harmonization in Oklab space (preserves original Lightness L and guards warmth b* >= -0.014)
+  float granulation = 0.0;
+  if (uPaletteBlend > 0.001) {
+    vec3 origSrgb = linearToSrgb(gradedLin);
+    vec3 origLab = linearToOklab(gradedLin);
+
+    vec3 lutCoord = (origSrgb * 15.0 + 0.5) / 16.0;
+    vec4 lutSample = texture(uGamutLut, lutCoord);
+    vec3 lutLin = srgbToLinear(lutSample.rgb);
+    vec3 lutLab = linearToOklab(lutLin);
+    granulation = lutSample.a * uPaletteBlend;
+
+    float chromaBlend = uPaletteBlend * 0.58;
+    float harmA = origLab.y + (lutLab.y - origLab.y) * chromaBlend;
+    float harmB = origLab.z + (lutLab.z - origLab.z) * chromaBlend;
+
+    // Warmth guardrail: prevent cold cyan/blue drift on warm & neutral pixels
+    float minAllowedB = origLab.z >= -0.015 ? max(-0.015, origLab.z - 0.014) : origLab.z - 0.020;
+    harmB = max(harmB, minAllowedB);
+
+    vec3 harmLin = oklabToLinear(vec3(origLab.x, harmA, harmB));
+    gradedLin = mix(gradedLin, harmLin, 0.92);
+  }
+
+  // Oklab Highlight Paper Reserve Mask M_paper: high Lightness & low Chroma reveals pure paper white
+  vec3 washLab = linearToOklab(gradedLin);
+  float C = length(washLab.yz);
+  float L_high = clamp(uHighlightClip, 0.82, 0.99);
+  float L_low = max(0.70, L_high - 0.11);
+  float M_paper = smoothstep(L_low, L_high, washLab.x) * (1.0 - smoothstep(0.035, 0.135, C));
+
+  // Paper Tooth Height & Valley Granulation
+  float hPaper = paperHeight(normPx);
+  float valleyPooling = (1.0 - hPaper) * (0.28 + granulation * 0.65);
+
+  // Backrun & Wet-Edge Pooling (directional gradient out toward bright edges + low-freq fBm bloom)
+  float lC = linearToOklab(baseLin).x;
+  float lB = linearToOklab(blurLin).x;
+  float outwardDiff = max(0.0, lB - lC);
+  float boundaryDiff = abs(lB - lC);
+  float cauliflower = smoothstep(0.32, 0.78, fbm2(aspectUv * (noiseScale * 0.55) + vec2(4.2, 1.9)));
+  float edgePool = clamp((boundaryDiff * 5.2 + outwardDiff * 7.8) * mix(0.75, 1.35, cauliflower), 0.0, 1.0);
+
+  // Shadow anchor prevents crushed black areas from muddying or blooming unnaturally
+  float origOklabL = sampleSafe(uEtf, vUv, uResolution, uHasLinear).a;
+  float shadowAnchor = smoothstep(0.06, 0.28, origOklabL);
+
+  // 2-Stage Beer-Lambert / Kubelka-Munk Transparent Subtractive Wash
+  vec3 paperWhiteLin = srgbToLinear(vec3(250.0 / 255.0, 249.0 / 255.0, 247.0 / 255.0));
+  vec3 absorptionK = -log(clamp(gradedLin / max(paperWhiteLin, vec3(0.05)), vec3(0.025), vec3(1.0)));
+
+  // Water transparency modulates pigment optical thickness d (preserve paper negative space via M_paper)
+  float baseThickness = mix(1.0, 1.0 - uWashTransparency * 0.85, shadowAnchor) * (1.0 - M_paper * 0.82);
+  // Stage 1: Base Wash + slight valley granulation settling
+  float dBase = baseThickness * (0.72 + valleyPooling * 0.14 * shadowAnchor);
+  // Stage 2: Second Glaze + Backrun coffee-ring border concentration
+  float dGlaze = baseThickness * (0.28 + edgePool * uWetEdgeStrength * 0.62 * shadowAnchor);
+
+  vec3 washOut = paperWhiteLin * exp(-absorptionK * (dBase + dGlaze));
+
+  // Ensure true highlight paper reserve gently converges to warm paper base
+  washOut = mix(washOut, paperWhiteLin, M_paper * 0.76);
+
+  if (uReplaceDarkWash > 0.5) {
+    vec3 outSrgb = linearToSrgb(washOut);
+    float outLum = lumaSrgb(outSrgb);
+    if (outLum < 0.31) {
+      float floorMask = 1.0 - smoothstep(0.16, 0.31, outLum);
+      float targetOutLum = mix(0.31, 0.38, clamp(outLum / 0.31, 0.0, 1.0));
+      vec3 safeOut = max(outSrgb, vec3(0.06));
+      float safeOutLum = max(0.06, lumaSrgb(safeOut));
+      vec3 floored = clamp(safeOut * (targetOutLum / safeOutLum), 0.0, 0.94);
+      washOut = srgbToLinear(mix(outSrgb, floored, floorMask * 0.90));
+    }
+  }
+
+  fragColor = vec4(clamp(washOut, 0.0, 1.0), clamp(granulation, 0.0, 1.0));
+}
+`;
+
+// Pass Final: ETF 1D Flow-Guided DoG Ink + Aperiodic Short-Stroke Hatching + Luminance Paper Tooth + IEC sRGB + TPDF Dither
+const PASS_FINAL_FDOG_COMPOSITE_FRAG = `${GLSL_PRELUDE}
+in vec2 vUv;
+uniform sampler2D uWash;
+uniform sampler2D uAbstract;
+uniform sampler2D uEtf;
+uniform vec2 uTexel;
+uniform vec2 uResolution;
+uniform float uHasLinear;
+uniform float uIsSignedFbo;
+uniform float uScaleFactor;
+uniform float uPaperStrength;
+uniform float uFdogStrength;
+uniform float uFdogSigmaC;
+uniform float uFdogRho;
+uniform float uFdogSharpness;
+uniform float uHighlightSuppress;
+uniform float uCoherenceBoost;
+uniform float uDryBrushSkip;
+uniform float uEnableHatching;
+uniform float uHatchDensity;
+uniform float uHatchStrokeWidth;
+uniform float uIsProxy;
+uniform float uSheetMode;
+uniform float uDebugPass;
+out vec4 fragColor;
+
+float evalCrossFlowDoG(vec2 uv, vec2 nDir, float sigmaC, float rho) {
+  float s1 = max(0.55, sigmaC);
+  float s2 = s1 * 1.6;
+  float stepCross = max(0.75, s1 * 0.72) * uScaleFactor;
+
+  float g1 = 0.0, w1 = 0.0;
+  float g2 = 0.0, w2 = 0.0;
+
+  for (int k = -2; k <= 2; k++) {
+    float dist = float(k) * stepCross;
+    vec2 sUv = clamp(uv + nDir * dist * uTexel, vec2(0.0005), vec2(0.9995));
+    // Blend 65% abstracted Oklab L + 35% original Oklab L so micro texture noise is ignored while architectural lines hold sharp
+    float lAbs = sampleSafe(uAbstract, sUv, uResolution, uHasLinear).a;
+    float lOrig = sampleSafe(uEtf, sUv, uResolution, uHasLinear).a;
+    float l = mix(lAbs, lOrig, 0.38);
+
+    float dNorm = float(k) * max(0.65, s1 * 0.72);
+    float k1 = exp(-(dNorm * dNorm) / (2.0 * s1 * s1));
+    float k2 = exp(-(dNorm * dNorm) / (2.0 * s2 * s2));
+    g1 += l * k1; w1 += k1;
+    g2 += l * k2; w2 += k2;
+  }
+
+  return (g1 / max(w1, 1e-4)) - rho * (g2 / max(w2, 1e-4));
+}
+
+float computeFDoGLine(vec2 uv, float hPaper) {
+  if (uFdogStrength <= 0.005) return 0.0;
+
+  vec2 currUv = uv;
+  vec4 etf0 = sampleSafe(uEtf, currUv, uResolution, uHasLinear);
+  vec2 t0 = decodeTangent(etf0.rg, uIsSignedFbo);
+  vec2 n0 = vec2(-t0.y, t0.x);
+  float coh0 = etf0.b;
+
+  float stepFlow = 1.25 * uScaleFactor;
+  float dogSum = evalCrossFlowDoG(currUv, n0, uFdogSigmaC, uFdogRho);
+  float weightSum = 1.0;
+
+  int flowSteps = uIsProxy > 0.5 ? 1 : 2;
+
+  // Forward Euler walk along tangent field +t
+  vec2 fUv = currUv;
+  vec2 fDir = t0;
+  for (int s = 1; s <= 2; s++) {
+    if (s > flowSteps) break;
+    fUv = clamp(fUv + fDir * stepFlow * uTexel, vec2(0.0005), vec2(0.9995));
+    vec2 tNext = decodeTangent(sampleSafe(uEtf, fUv, uResolution, uHasLinear).rg, uIsSignedFbo);
+    if (dot(fDir, tNext) < 0.0) tNext = -tNext;
+    fDir = tNext;
+    vec2 nNext = vec2(-fDir.y, fDir.x);
+    float w = exp(-float(s * s) / 2.6);
+    dogSum += evalCrossFlowDoG(fUv, nNext, uFdogSigmaC, uFdogRho) * w;
+    weightSum += w;
+  }
+
+  // Backward Euler walk along tangent field -t
+  vec2 bUv = currUv;
+  vec2 bDir = -t0;
+  for (int s = 1; s <= 2; s++) {
+    if (s > flowSteps) break;
+    bUv = clamp(bUv + bDir * stepFlow * uTexel, vec2(0.0005), vec2(0.9995));
+    vec2 tNext = decodeTangent(sampleSafe(uEtf, bUv, uResolution, uHasLinear).rg, uIsSignedFbo);
+    if (dot(bDir, tNext) < 0.0) tNext = -tNext;
+    bDir = tNext;
+    vec2 nNext = vec2(-bDir.y, bDir.x);
+    float w = exp(-float(s * s) / 2.6);
+    dogSum += evalCrossFlowDoG(bUv, nNext, uFdogSigmaC, uFdogRho) * w;
+    weightSum += w;
+  }
+
+  float fdog = dogSum / max(weightSum, 1e-4);
+  // Threshold negative valleys (dark edge sides) smoothly via tanh
+  float edgeResp = fdog < 0.0 ? clamp(-tanh(uFdogSharpness * fdog), 0.0, 1.0) : 0.0;
+  edgeResp = smoothstep(0.08, 0.54, edgeResp);
+
+  float hlSuppress = 1.0 - uHighlightSuppress * smoothstep(0.76, 0.95, etf0.a);
+  float cohBoost = mix(1.0, 0.38 + 0.88 * coh0, uCoherenceBoost);
+
+  // Subtle paper-tooth dry-brush skip along strokes (no artificial gaps in deep contours)
+  float toothSkip = mix(1.0, smoothstep(0.14, 0.56, hPaper + 0.16), uDryBrushSkip);
+
+  return clamp(edgeResp * hlSuppress * cohBoost * toothSkip * uFdogStrength, 0.0, 0.96);
+}
+
+float evalAperiodicHatchLayer(vec2 coord, float angleRad, float cellSize, float strokeWidth, float seedOff) {
+  float c = cos(angleRad);
+  float s = sin(angleRad);
+  vec2 rotP = vec2(c * coord.x - s * coord.y, s * coord.x + c * coord.y);
+
+  vec2 cell = floor(rotP / cellSize);
+  vec2 local = fract(rotP / cellSize) - 0.5;
+
+  float r1 = hash21(cell + vec2(seedOff, 11.3));
+  float r2 = hash21(cell + vec2(37.1, seedOff * 1.7));
+  float r3 = hash21(cell + vec2(71.9, 19.7 + seedOff));
+
+  // Randomly omit ~25% of cells so hatching feels genuinely hand-sketched rather than mechanical
+  if (r3 < 0.24) return 0.0;
+
+  // Jitter stroke position & slight wobble within cell
+  float posY = (r1 - 0.5) * 0.42;
+  float posX = (r2 - 0.5) * 0.22;
+  float halfLen = mix(0.24, 0.46, r2);
+  float wobble = sin((local.x - posX) * 6.28 + r1 * 6.28) * 0.035;
+
+  float dY = abs((local.y - posY) + wobble);
+  float dX = abs(local.x - posX);
+
+  float lineMask = 1.0 - smoothstep(strokeWidth * 0.45, strokeWidth, dY);
+  float lenEnvelope = 1.0 - smoothstep(halfLen * 0.55, halfLen, dX);
+  return lineMask * lenEnvelope * mix(0.65, 1.0, r1);
+}
+
+float computeAperiodicHatching(vec2 uv, vec2 normPx, float shadowL, float coh, vec2 etfT) {
+  if (uEnableHatching < 0.5) return 0.0;
+
+  // Suppress flat open areas (sky / calm water) so hatching anchors strictly to structured shadows
+  vec4 absL = sampleSafe(uAbstract, clamp(uv + vec2(2.0, 0.0) * uTexel, vec2(0.0005), vec2(0.9995)), uResolution, uHasLinear);
+  vec4 absU = sampleSafe(uAbstract, clamp(uv + vec2(0.0, 2.0) * uTexel, vec2(0.0005), vec2(0.9995)), uResolution, uHasLinear);
+  float localRelief = abs(absL.a - shadowL) + abs(absU.a - shadowL);
+  float structMask = smoothstep(0.04, 0.24, coh + localRelief * 4.5);
+
+  float dark1 = (1.0 - smoothstep(0.24, 0.36, shadowL)) * structMask;
+  if (dark1 <= 0.01) return 0.0;
+
+  // Slightly align stroke tilt toward local ETF orientation while retaining classic sketch diagonal
+  float etfAngle = atan(etfT.y, etfT.x);
+  float baseAngle = mix(0.7854, etfAngle * 0.35 + 0.62, coh * 0.55);
+
+  float cellSize = mix(17.0, 12.0, clamp(uHatchDensity, 0.0, 1.0));
+  float h1 = evalAperiodicHatchLayer(normPx, baseAngle, cellSize, uHatchStrokeWidth, 3.1);
+  float h1Overlap = evalAperiodicHatchLayer(normPx + vec2(cellSize * 0.48, cellSize * 0.31), baseAngle + 0.08, cellSize * 1.08, uHatchStrokeWidth, 14.7);
+  float layer1 = max(h1, h1Overlap) * dark1;
+
+  float dark2 = (1.0 - smoothstep(0.11, 0.21, shadowL)) * structMask;
+  float layer2 = 0.0;
+  if (dark2 > 0.01) {
+    float h2 = evalAperiodicHatchLayer(normPx, baseAngle - 1.48, cellSize * 1.06, uHatchStrokeWidth * 0.95, 29.4);
+    layer2 = h2 * dark2;
+  }
+
+  return clamp(max(layer1 * 0.85, layer2 * 0.92), 0.0, 0.92);
+}
+
+void main() {
+  vec4 washSample = sampleSafe(uWash, vUv, uResolution, uHasLinear);
+  vec3 washLin = washSample.rgb;
+  float granulation = washSample.a;
+
+  vec4 etf0 = sampleSafe(uEtf, vUv, uResolution, uHasLinear);
+  vec2 etfT = decodeTangent(etf0.rg, uIsSignedFbo);
+  float coh = etf0.b;
+  float origOklabL = etf0.a;
+
+  vec2 normPx = vUv * (uResolution / max(uScaleFactor, 0.35));
+  float hPaper = paperHeight(normPx);
+
+  // Contour FDoG Ink
+  float inkContour = computeFDoGLine(vUv, hPaper);
+
+  // Aperiodic short-stroke shadow hatching
+  float absOklabL = sampleSafe(uAbstract, vUv, uResolution, uHasLinear).a;
+  float shadowL = mix(linearToOklab(washLin).x, absOklabL, 0.35);
+  float hatchAlpha = computeAperiodicHatching(vUv, normPx, shadowL, coh, etfT);
+
+  float combinedInk = clamp(max(inkContour, hatchAlpha), 0.0, 0.96);
+  vec3 waterproofInkLin = srgbToLinear(vec3(24.0 / 255.0, 25.0 / 255.0, 27.0 / 255.0));
+
+  vec3 baseLin = uSheetMode > 0.5 ? srgbToLinear(vec3(1.0)) : washLin;
+  vec3 inkedLin = mix(baseLin, waterproofInkLin, combinedInk);
+
+  // Pass 3 debug outputs wash + ink before paper tooth; Pass 4 applies paper tooth + TPDF dither
+  if (uSheetMode < 0.5 && uDebugPass > 3.5) {
+    float shadowAnchor = smoothstep(0.05, 0.26, origOklabL);
+    float effectivePaper = uPaperStrength * (1.0 + granulation * 0.35) * shadowAnchor;
+    float paperFactor = mix(1.0, 0.64 + 0.38 * hPaper, clamp(effectivePaper, 0.0, 0.40));
+    inkedLin = clamp(inkedLin * paperFactor, 0.0, 1.0);
+  }
+
+  vec3 outSrgb = linearToSrgb(inkedLin) + tpdfDither(gl_FragCoord.xy);
+  fragColor = vec4(clamp(outSrgb, 0.0, 1.0), 1.0);
+}
+`;
+
+// Sketch Pass: Single-pass ETF Flow-Guided Underdrawing + 3-Step Tonal Shadow Boundary + Graphite Paper Tooth
+const PASS_SKETCH_XDOG_FRAG = `${GLSL_PRELUDE}
+in vec2 vUv;
+uniform sampler2D uAbstract;
+uniform sampler2D uEtf;
+uniform vec2 uTexel;
+uniform vec2 uResolution;
+uniform float uHasLinear;
+uniform float uIsSignedFbo;
+uniform float uScaleFactor;
+uniform float uSigma;
+uniform float uSharpness;
+uniform float uThreshold;
+uniform float uWeight;
+uniform float uHighlightSuppress;
+uniform float uCoherenceBoost;
+uniform float uShadowBoundary;
+uniform float uPencilTexture;
+out vec4 fragColor;
+
+float evalSketchCross(vec2 uv, vec2 nDir, float sigmaC, float threshold, float sharpness, out float outG2) {
+  float s1 = max(0.75, sigmaC);
+  float s2 = s1 * 1.65;
+  float stepCross = max(0.85, s1 * 0.72) * uScaleFactor;
+
+  float g1 = 0.0, w1 = 0.0;
+  float g2 = 0.0, w2 = 0.0;
+
+  for (int k = -2; k <= 2; k++) {
+    vec2 sUv = clamp(uv + nDir * float(k) * stepCross * uTexel, vec2(0.0005), vec2(0.9995));
+    float l = mix(
+      sampleSafe(uAbstract, sUv, uResolution, uHasLinear).a,
+      sampleSafe(uEtf, sUv, uResolution, uHasLinear).a,
+      0.32
+    );
+    float dNorm = float(k) * max(0.7, s1 * 0.72);
+    float k1 = exp(-(dNorm * dNorm) / (2.0 * s1 * s1));
+    float k2 = exp(-(dNorm * dNorm) / (2.0 * s2 * s2));
+    g1 += l * k1; w1 += k1;
+    g2 += l * k2; w2 += k2;
+  }
+
+  float mean1 = g1 / max(w1, 1e-4);
+  float mean2 = g2 / max(w2, 1e-4);
+  outG2 = mean2;
+  float xdog = 1.0 + sharpness * (mean1 - 0.992 * mean2);
+  return xdog < threshold ? clamp(-tanh(5.8 * (xdog - threshold)), 0.0, 1.0) : 0.0;
+}
+
+int tonalZone3(float lum) {
+  if (lum >= 0.72) return 2;
+  if (lum >= 0.44) return 1;
+  return 0;
+}
+
+void main() {
+  vec4 etf0 = sampleSafe(uEtf, vUv, uResolution, uHasLinear);
+  vec2 t0 = decodeTangent(etf0.rg, uIsSignedFbo);
+  vec2 n0 = vec2(-t0.y, t0.x);
+  float coh = etf0.b;
+
+  float g2Center = 0.5;
+  float stroke = evalSketchCross(vUv, n0, uSigma, uThreshold, uSharpness, g2Center);
+
+  // Along-flow continuity blend (-1, +1 steps along tangent)
+  float dummy = 0.0;
+  float stepFlow = 1.35 * uScaleFactor;
+  float sFwd = evalSketchCross(clamp(vUv + t0 * stepFlow * uTexel, vec2(0.0005), vec2(0.9995)), n0, uSigma, uThreshold, uSharpness, dummy);
+  float sBwd = evalSketchCross(clamp(vUv - t0 * stepFlow * uTexel, vec2(0.0005), vec2(0.9995)), n0, uSigma, uThreshold, uSharpness, dummy);
+  stroke = stroke * 0.52 + (sFwd + sBwd) * 0.24;
+
+  float hlFactor = 1.0 - uHighlightSuppress * smoothstep(0.70, 0.92, g2Center);
+  float cohFactor = mix(1.0, 0.38 + 0.85 * coh, uCoherenceBoost);
+  stroke = clamp(stroke * hlFactor * cohFactor * uWeight, 0.0, 1.0);
+
+  // 3-step tonal shadow boundary guide (stochastic dashed touch, no global grid)
+  float guideAlpha = 0.0;
+  if (uShadowBoundary > 0.5) {
+    float off = 1.6 * uScaleFactor;
+    int zC = tonalZone3(sampleSafe(uAbstract, vUv, uResolution, uHasLinear).a);
+    int zL = tonalZone3(sampleSafe(uAbstract, clamp(vUv + vec2(-off, 0.0) * uTexel, vec2(0.0005), vec2(0.9995)), uResolution, uHasLinear).a);
+    int zR = tonalZone3(sampleSafe(uAbstract, clamp(vUv + vec2( off, 0.0) * uTexel, vec2(0.0005), vec2(0.9995)), uResolution, uHasLinear).a);
+    int zU = tonalZone3(sampleSafe(uAbstract, clamp(vUv + vec2(0.0, -off) * uTexel, vec2(0.0005), vec2(0.9995)), uResolution, uHasLinear).a);
+    int zD = tonalZone3(sampleSafe(uAbstract, clamp(vUv + vec2(0.0,  off) * uTexel, vec2(0.0005), vec2(0.9995)), uResolution, uHasLinear).a);
+    if (zC != zL || zC != zR || zC != zU || zC != zD) {
+      vec2 normPx = vUv * (uResolution / max(uScaleFactor, 0.35));
+      float dash = smoothstep(0.32, 0.65, valueNoise(normPx * 0.14));
+      guideAlpha = dash * 0.28;
+    }
+  }
+
+  vec2 normPx = vUv * (uResolution / max(uScaleFactor, 0.35));
+  if (uPencilTexture > 0.5) {
+    vec3 paperToneLin = srgbToLinear(vec3(250.0 / 255.0, 249.0 / 255.0, 247.0 / 255.0));
+    vec3 graphiteLin = srgbToLinear(vec3(58.0 / 255.0, 61.0 / 255.0, 66.0 / 255.0));
+    float h = paperHeight(normPx);
+    float toothMask = mix(0.46, 1.05, smoothstep(0.16, 0.84, h));
+    float alpha = clamp(max(stroke * toothMask, guideAlpha * 0.88), 0.0, 0.94);
+    vec3 outSrgb = linearToSrgb(mix(paperToneLin, graphiteLin, alpha)) + tpdfDither(gl_FragCoord.xy);
+    fragColor = vec4(clamp(outSrgb, 0.0, 1.0), 1.0);
+  } else {
+    vec3 paperToneLin = srgbToLinear(vec3(1.0));
+    vec3 cleanInkLin = srgbToLinear(vec3(28.0 / 255.0, 30.0 / 255.0, 34.0 / 255.0));
+    float alpha = clamp(max(stroke, guideAlpha), 0.0, 0.96);
+    vec3 outSrgb = linearToSrgb(mix(paperToneLin, cleanInkLin, alpha)) + tpdfDither(gl_FragCoord.xy);
+    fragColor = vec4(clamp(outSrgb, 0.0, 1.0), 1.0);
+  }
+}
+`;
+
+// Debug Blit Pass: Encodes Linear RGBA16F pass buffer -> sRGB RGBA8 with TPDF dithering for readPixels
+const PASS_LINEAR_DEBUG_BLIT_FRAG = `${GLSL_PRELUDE}
+in vec2 vUv;
+uniform sampler2D uLinearTex;
+uniform vec2 uTexSize;
+uniform float uHasLinear;
+out vec4 fragColor;
+
+void main() {
+  vec3 lin = sampleSafe(uLinearTex, vUv, uTexSize, uHasLinear).rgb;
+  vec3 outSrgb = linearToSrgb(clamp(lin, 0.0, 1.0)) + tpdfDither(gl_FragCoord.xy);
+  fragColor = vec4(clamp(outSrgb, 0.0, 1.0), 1.0);
 }
 `;
 
@@ -800,44 +1080,79 @@ interface FboTarget {
   tex: WebGLTexture;
   width: number;
   height: number;
+  bytesPerPixel: number;
 }
 
 export class WebGLWatercolorEngine {
   private canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext;
-  private vao: WebGLVertexArrayObject;
-  private vbo: WebGLBuffer;
+  private options: WebGLEngineOptions;
+  private capabilities: GLCapabilities;
+  private contextLost = false;
 
-  private progPass1A: WebGLProgram;
-  private progPass1B: WebGLProgram;
-  private progPass2: WebGLProgram;
-  private progPass3: WebGLProgram;
-  private progPass4: WebGLProgram;
-  private progSketchH: WebGLProgram;
-  private progSketchV: WebGLProgram;
-  private progSketchFinal: WebGLProgram;
-  private progPass5Liner: WebGLProgram;
+  private vao!: WebGLVertexArrayObject;
+  private vbo!: WebGLBuffer;
 
-  private srcTex: WebGLTexture;
-  private lutTex: WebGLTexture;
-  private fboTensor: FboTarget | null = null;
-  private fboWash: FboTarget | null = null;
-  private fboWetWash: FboTarget | null = null;
-  private fboColored: FboTarget | null = null;
-  private fboFinal: FboTarget | null = null;
-  private fboSketchH: FboTarget | null = null;
-  private fboSketchV: FboTarget | null = null;
-  private fboSketchFinal: FboTarget | null = null;
-  private fboLinerFinal: FboTarget | null = null;
+  private progEtfInit!: WebGLProgram;
+  private progEtfSmooth!: WebGLProgram;
+  private progPyramidHalf!: WebGLProgram;
+  private progPyramidQuarter!: WebGLProgram;
+  private progEdgeUpMerge!: WebGLProgram;
+  private progWashPhysics!: WebGLProgram;
+  private progFinalFdog!: WebGLProgram;
+  private progSketch!: WebGLProgram;
+  private progDebugBlit!: WebGLProgram;
 
-  private lastPass12Key = '';
-  private lastSketchBlurKey = '';
+  private uniformCache = new WeakMap<WebGLProgram, Map<string, WebGLUniformLocation | null>>();
+
+  private srcTex!: WebGLTexture;
+  private lutTex!: WebGLTexture;
+
+  // Strict 6-FBO Ping-Pong Pool (total <= 64 MB VRAM)
+  private fboFullA: FboTarget | null = null;
+  private fboFullB: FboTarget | null = null;
+  private fboEtf: FboTarget | null = null;
+  private fboHalf: FboTarget | null = null;
+  private fboQuarter: FboTarget | null = null;
+  private fboOutput: FboTarget | null = null;
+
+  private lastPass1Key = '';
+  private lastPass2Key = '';
   private lastLutKey = '';
   private fboW = 0;
   private fboH = 0;
+  private vramBytes = 0;
 
-  constructor() {
+  private handleContextLostBound = (e: Event) => {
+    e.preventDefault();
+    this.contextLost = true;
+    this.options.onContextLost?.();
+  };
+
+  private handleContextRestoredBound = () => {
+    this.contextLost = false;
+    this.fboFullA = null;
+    this.fboFullB = null;
+    this.fboEtf = null;
+    this.fboHalf = null;
+    this.fboQuarter = null;
+    this.fboOutput = null;
+    this.fboW = 0;
+    this.fboH = 0;
+    this.vramBytes = 0;
+    this.lastPass1Key = '';
+    this.lastPass2Key = '';
+    this.lastLutKey = '';
+    this.initResources();
+    this.options.onContextRestored?.();
+  };
+
+  constructor(options: WebGLEngineOptions = {}) {
+    this.options = options;
     this.canvas = document.createElement('canvas');
+    this.canvas.addEventListener('webglcontextlost', this.handleContextLostBound, false);
+    this.canvas.addEventListener('webglcontextrestored', this.handleContextRestoredBound, false);
+
     const gl = this.canvas.getContext('webgl2', {
       alpha: false,
       antialias: false,
@@ -849,6 +1164,32 @@ export class WebGLWatercolorEngine {
       throw new Error('WebGL2 unavailable');
     }
     this.gl = gl;
+    this.capabilities = detectCapabilities(gl, Boolean(options.forceNearestHalfFloat));
+    this.initResources();
+  }
+
+  public getCapabilities(): GLCapabilities {
+    return { ...this.capabilities };
+  }
+
+  public getVramUsageBytes(): number {
+    return this.vramBytes;
+  }
+
+  public isContextLostState(): boolean {
+    return this.contextLost || this.gl.isContextLost();
+  }
+
+  private initResources() {
+    const gl = this.gl;
+    this.capabilities = detectCapabilities(gl, Boolean(this.options.forceNearestHalfFloat));
+
+    // Enforce deterministic color & Straight Alpha state
+    gl.disable(gl.BLEND);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
 
     const vao = gl.createVertexArray();
     const vbo = gl.createBuffer();
@@ -864,27 +1205,28 @@ export class WebGLWatercolorEngine {
       gl.STATIC_DRAW
     );
 
-    this.progPass1A = createProgram(gl, PASS1A_TENSOR_FRAG);
-    this.progPass1B = createProgram(gl, PASS1B_STROKE_FRAG);
-    this.progPass2 = createProgram(gl, PASS2_WARP_WETEDGE_FRAG);
-    this.progPass3 = createProgram(gl, PASS3_INK_PALETTE_FRAG);
-    this.progPass4 = createProgram(gl, PASS4_PAPER_FRAG);
-    this.progSketchH = createProgram(gl, PASS_SKETCH_BLUR_H_FRAG);
-    this.progSketchV = createProgram(gl, PASS_SKETCH_BLUR_V_FRAG);
-    this.progSketchFinal = createProgram(gl, PASS_SKETCH_XDOG_FRAG);
-    this.progPass5Liner = createProgram(gl, PASS5_PIGMENT_LINER_FRAG);
+    this.progEtfInit = createProgram(gl, PASS_ETF_INIT_FRAG);
+    this.progEtfSmooth = createProgram(gl, PASS_ETF_SMOOTH_FRAG);
+    this.progPyramidHalf = createProgram(gl, PASS_PYRAMID_HALF_FRAG);
+    this.progPyramidQuarter = createProgram(gl, PASS_PYRAMID_QUARTER_FRAG);
+    this.progEdgeUpMerge = createProgram(gl, PASS_EDGE_UP_MERGE_FRAG);
+    this.progWashPhysics = createProgram(gl, PASS_WASH_PHYSICS_FRAG);
+    this.progFinalFdog = createProgram(gl, PASS_FINAL_FDOG_COMPOSITE_FRAG);
+    this.progSketch = createProgram(gl, PASS_SKETCH_XDOG_FRAG);
+    this.progDebugBlit = createProgram(gl, PASS_LINEAR_DEBUG_BLIT_FRAG);
 
     for (const prog of [
-      this.progPass1A,
-      this.progPass1B,
-      this.progPass2,
-      this.progPass3,
-      this.progPass4,
-      this.progSketchH,
-      this.progSketchV,
-      this.progSketchFinal,
-      this.progPass5Liner,
+      this.progEtfInit,
+      this.progEtfSmooth,
+      this.progPyramidHalf,
+      this.progPyramidQuarter,
+      this.progEdgeUpMerge,
+      this.progWashPhysics,
+      this.progFinalFdog,
+      this.progSketch,
+      this.progDebugBlit,
     ]) {
+      this.uniformCache.set(prog, new Map());
       const loc = gl.getAttribLocation(prog, 'aPos');
       gl.enableVertexAttribArray(loc);
       gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
@@ -910,56 +1252,113 @@ export class WebGLWatercolorEngine {
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
   }
 
+  private getUniformLoc(prog: WebGLProgram, name: string): WebGLUniformLocation | null {
+    let map = this.uniformCache.get(prog);
+    if (!map) {
+      map = new Map();
+      this.uniformCache.set(prog, map);
+    }
+    if (map.has(name)) return map.get(name)!;
+    const loc = this.gl.getUniformLocation(prog, name);
+    map.set(name, loc);
+    return loc;
+  }
+
+  private set1i(prog: WebGLProgram, name: string, val: number) {
+    this.gl.uniform1i(this.getUniformLoc(prog, name), val);
+  }
+
+  private set1f(prog: WebGLProgram, name: string, val: number) {
+    this.gl.uniform1f(this.getUniformLoc(prog, name), val);
+  }
+
+  private set2f(prog: WebGLProgram, name: string, x: number, y: number) {
+    this.gl.uniform2f(this.getUniformLoc(prog, name), x, y);
+  }
+
+  private destroyFboPool() {
+    const gl = this.gl;
+    const destroy = (target: FboTarget | null) => {
+      if (!target) return;
+      gl.deleteFramebuffer(target.fbo);
+      gl.deleteTexture(target.tex);
+    };
+    destroy(this.fboFullA);
+    destroy(this.fboFullB);
+    destroy(this.fboEtf);
+    destroy(this.fboHalf);
+    destroy(this.fboQuarter);
+    destroy(this.fboOutput);
+    this.fboFullA = null;
+    this.fboFullB = null;
+    this.fboEtf = null;
+    this.fboHalf = null;
+    this.fboQuarter = null;
+    this.fboOutput = null;
+    this.vramBytes = 0;
+  }
+
   private ensureFbos(w: number, h: number) {
-    if (this.fboW === w && this.fboH === h && this.fboTensor) return;
+    if (this.fboW === w && this.fboH === h && this.fboFullA && this.fboOutput) return;
     const gl = this.gl;
     this.canvas.width = w;
     this.canvas.height = h;
     this.fboW = w;
     this.fboH = h;
 
-    const destroy = (target: FboTarget | null) => {
-      if (!target) return;
-      gl.deleteFramebuffer(target.fbo);
-      gl.deleteTexture(target.tex);
-    };
+    this.destroyFboPool();
 
-    destroy(this.fboTensor);
-    destroy(this.fboWash);
-    destroy(this.fboWetWash);
-    destroy(this.fboColored);
-    destroy(this.fboFinal);
-    destroy(this.fboSketchH);
-    destroy(this.fboSketchV);
-    destroy(this.fboSketchFinal);
-    destroy(this.fboLinerFinal);
+    const useHalfFloat = this.capabilities.canRenderHalfFloat;
+    const fboFilter = useHalfFloat
+      ? this.capabilities.canLinearFilterHalfFloat
+        ? gl.LINEAR
+        : gl.NEAREST
+      : gl.LINEAR;
 
-    const makeFbo = (): FboTarget => {
+    const makeFbo = (fw: number, fh: number, forceRgba8 = false): FboTarget => {
       const tex = gl.createTexture()!;
       gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      const isRgba8 = forceRgba8 || !useHalfFloat;
+      const filter = isRgba8 ? gl.LINEAR : fboFilter;
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+
+      if (isRgba8) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, fw, fh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, fw, fh, 0, gl.RGBA, gl.HALF_FLOAT, null);
+      }
 
       const fbo = gl.createFramebuffer()!;
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-      return { fbo, tex, width: w, height: h };
+
+      const bytesPerPixel = isRgba8 ? 4 : 8;
+      return { fbo, tex, width: fw, height: fh, bytesPerPixel };
     };
 
-    this.fboTensor = makeFbo();
-    this.fboWash = makeFbo();
-    this.fboWetWash = makeFbo();
-    this.fboColored = makeFbo();
-    this.fboFinal = makeFbo();
-    this.fboSketchH = makeFbo();
-    this.fboSketchV = makeFbo();
-    this.fboSketchFinal = makeFbo();
-    this.fboLinerFinal = makeFbo();
-    this.lastPass12Key = '';
-    this.lastSketchBlurKey = '';
+    const hw = Math.max(16, Math.ceil(w / 2));
+    const hh = Math.max(16, Math.ceil(h / 2));
+    const qw = Math.max(16, Math.ceil(w / 4));
+    const qh = Math.max(16, Math.ceil(h / 4));
+
+    this.fboFullA = makeFbo(w, h, false);
+    this.fboFullB = makeFbo(w, h, false);
+    this.fboEtf = makeFbo(w, h, false);
+    this.fboHalf = makeFbo(hw, hh, false);
+    this.fboQuarter = makeFbo(qw, qh, false);
+    this.fboOutput = makeFbo(w, h, true);
+
+    this.vramBytes =
+      (w * h * this.fboFullA.bytesPerPixel) * 3 +
+      hw * hh * this.fboHalf.bytesPerPixel +
+      qw * qh * this.fboQuarter.bytesPerPixel +
+      w * h * this.fboOutput.bytesPerPixel;
+
+    this.lastPass1Key = '';
+    this.lastPass2Key = '';
   }
 
   private uploadLutIfNeeded(gamutModel: PaletteGamutModel, gamutKey: string) {
@@ -968,7 +1367,6 @@ export class WebGLWatercolorEngine {
     const size = 16;
     const packed = new Uint8Array(size * size * size * 4);
 
-    // Transpose CPU [ri][gi][bi] -> WebGL2 3D Texture (x=ri, y=gi, z=bi)
     for (let ri = 0; ri < size; ri++) {
       for (let gi = 0; gi < size; gi++) {
         for (let bi = 0; bi < size; bi++) {
@@ -1000,51 +1398,113 @@ export class WebGLWatercolorEngine {
     this.lastLutKey = gamutKey;
   }
 
+  private getLinerTuning(params: WebGLPassParams) {
+    const { width, height, settings } = params;
+    const mode = resolveModeConfig(params);
+    const linerActive = settings.pigmentLiner.enabled;
+    const nib = settings.pigmentLiner.nibPreset;
+    const scaleFactor = Math.max(width, height) / 1120;
+
+    const areaCm2 = Math.max(50, settings.paperWidthCm * settings.paperHeightCm);
+    const paperFineScale = Math.max(0.84, Math.min(1.18, 1.06 - (Math.sqrt(areaCm2) - 20) / 140));
+
+    let fdogStrength = 0.0;
+    let fdogSigmaC = 0.9;
+    let fdogRho = 0.985;
+    let fdogSharpness = 16.0;
+    let dryBrushSkip = 0.14;
+    let hatchDensity = 0.55;
+    let hatchStrokeWidth = 0.068;
+
+    if (linerActive) {
+      fdogStrength = 0.92;
+      fdogSigmaC =
+        (nib === '0.1' ? 0.72 : nib === '0.3' ? 0.95 : 1.28) *
+        paperFineScale *
+        Math.max(0.82, Math.min(1.22, mode.xdogSigma / 1.15));
+      fdogRho = nib === '0.1' ? 0.988 : nib === '0.3' ? 0.984 : 0.978;
+      fdogSharpness = mode.xdogSharpness * (nib === '0.1' ? 1.15 : nib === '0.5' ? 0.92 : 1.02);
+      dryBrushSkip = nib === '0.1' ? 0.10 : nib === '0.3' ? 0.16 : 0.22;
+      hatchDensity = nib === '0.1' ? 0.78 : nib === '0.3' ? 0.55 : 0.34;
+      hatchStrokeWidth = nib === '0.1' ? 0.054 : nib === '0.3' ? 0.072 : 0.095;
+    } else if (mode.inkLineStrength > 0.01 && settings.inkLineStrength > 1) {
+      fdogStrength = clamp(
+        mode.inkLineStrength * (0.35 + (settings.inkLineStrength / 100) * 0.8),
+        0,
+        0.92
+      );
+      fdogSigmaC = Math.max(0.75, Math.min(1.4, mode.xdogSigma * 0.85));
+      fdogRho = 0.983;
+      fdogSharpness = mode.xdogSharpness * 0.92;
+      dryBrushSkip = 0.18;
+    }
+
+    return {
+      mode,
+      scaleFactor,
+      fdogStrength,
+      fdogSigmaC,
+      fdogRho,
+      fdogSharpness,
+      dryBrushSkip,
+      hatchDensity,
+      hatchStrokeWidth,
+    };
+  }
+
   public render(
     adjustedSourceRgba: Uint8ClampedArray,
     params: WebGLPassParams,
     gamutModel: PaletteGamutModel,
     gamutKey: string
   ): Uint8ClampedArray {
+    if (this.isContextLostState()) {
+      throw new Error('WebGL2 context lost');
+    }
+
     const gl = this.gl;
     const { width, height, settings } = params;
+    const isProxy = Boolean(params.isInteractiveProxy);
     const mode = resolveModeConfig(params);
 
     this.ensureFbos(width, height);
-    gl.viewport(0, 0, width, height);
+    gl.disable(gl.BLEND);
     gl.bindVertexArray(this.vao);
 
-    const resScale = Math.max(width, height) / 720;
-    const effectiveRadius =
-      mode.smoothRadiusPx * params.brushScaleRatio * Math.max(0.55, resScale);
-    const effectiveEdgeThresh = Math.max(
-      0.04,
-      Math.min(0.35, mode.edgeThreshold + (settings.detailOffset / 100) * 0.14)
-    );
-    const effectiveWarpPx =
-      mode.warpDisplacementPx * (0.2 + (settings.wetnessSpread / 100) * 1.45) * Math.max(0.65, resScale);
-    const effectiveWetEdge =
-      mode.wetEdgeStrength * (settings.wetEdgeIntensity / 55);
-    const effectiveWashLift = (settings.washTransparency / 100) * 0.14;
+    const scaleFactor = Math.max(width, height) / 1120;
+    const hasLinearFlag = this.capabilities.canLinearFilterHalfFloat ? 1.0 : 0.0;
+    const isSignedFboFlag = this.capabilities.canRenderHalfFloat ? 1.0 : 0.0;
 
-    const pass12Key = [
+    // Resolution-independent parameters scaled consistently between 560px proxy, 1120px HQ, and 1400px export
+    const effectiveRadius =
+      mode.smoothRadiusPx * params.brushScaleRatio * Math.max(0.55, scaleFactor * 1.45);
+    const effectiveEdgeThresh = clamp(
+      mode.edgeThreshold + (settings.detailOffset / 100) * 0.14,
+      0.04,
+      0.35
+    );
+    const detailPreserve = clamp(
+      0.16 + (settings.detailOffset / 100) * 0.22 - (settings.brushOffset / 100) * 0.12,
+      0.04,
+      0.42
+    );
+
+    const pass1Key = [
       params.sourceKey,
       width,
       height,
       mode.id,
       effectiveRadius.toFixed(2),
       effectiveEdgeThresh.toFixed(3),
+      detailPreserve.toFixed(3),
       mode.anisotropyStrength.toFixed(3),
-      effectiveWarpPx.toFixed(2),
-      mode.warpNoiseScale.toFixed(2),
-      effectiveWetEdge.toFixed(3),
-      mode.highlightClip.toFixed(3),
-      effectiveWashLift.toFixed(3),
+      isProxy ? 1 : 0,
     ].join('|');
 
-    if (pass12Key !== this.lastPass12Key) {
+    if (pass1Key !== this.lastPass1Key) {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
       const uploadView = new Uint8Array(
@@ -1064,59 +1524,144 @@ export class WebGLWatercolorEngine {
         uploadView
       );
 
-      // Pass 1A: Structure Tensor
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboTensor!.fbo);
-      gl.useProgram(this.progPass1A);
+      // 1) ETF Init + Smooth (HQ: 2 smooth passes; Proxy: 1 smooth pass; result always lands in fboEtf)
+      gl.viewport(0, 0, width, height);
+      if (isProxy) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboFullA!.fbo);
+        gl.useProgram(this.progEtfInit);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
+        this.set1i(this.progEtfInit, 'uSource', 0);
+        this.set2f(this.progEtfInit, 'uTexel', 1 / width, 1 / height);
+        this.set1f(this.progEtfInit, 'uIsSignedFbo', isSignedFboFlag);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboEtf!.fbo);
+        gl.useProgram(this.progEtfSmooth);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.fboFullA!.tex);
+        this.set1i(this.progEtfSmooth, 'uEtf', 0);
+        this.set2f(this.progEtfSmooth, 'uTexel', 1 / width, 1 / height);
+        this.set2f(this.progEtfSmooth, 'uTexSize', width, height);
+        this.set1f(this.progEtfSmooth, 'uHasLinear', hasLinearFlag);
+        this.set1f(this.progEtfSmooth, 'uIsSignedFbo', isSignedFboFlag);
+        this.set1f(this.progEtfSmooth, 'uRadiusPx', Math.max(1.5, 3.2 * scaleFactor));
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      } else {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboEtf!.fbo);
+        gl.useProgram(this.progEtfInit);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
+        this.set1i(this.progEtfInit, 'uSource', 0);
+        this.set2f(this.progEtfInit, 'uTexel', 1 / width, 1 / height);
+        this.set1f(this.progEtfInit, 'uIsSignedFbo', isSignedFboFlag);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboFullA!.fbo);
+        gl.useProgram(this.progEtfSmooth);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.fboEtf!.tex);
+        this.set1i(this.progEtfSmooth, 'uEtf', 0);
+        this.set2f(this.progEtfSmooth, 'uTexel', 1 / width, 1 / height);
+        this.set2f(this.progEtfSmooth, 'uTexSize', width, height);
+        this.set1f(this.progEtfSmooth, 'uHasLinear', hasLinearFlag);
+        this.set1f(this.progEtfSmooth, 'uIsSignedFbo', isSignedFboFlag);
+        this.set1f(this.progEtfSmooth, 'uRadiusPx', Math.max(1.6, 3.6 * scaleFactor));
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboEtf!.fbo);
+        gl.useProgram(this.progEtfSmooth);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.fboFullA!.tex);
+        this.set1i(this.progEtfSmooth, 'uEtf', 0);
+        this.set2f(this.progEtfSmooth, 'uTexel', 1 / width, 1 / height);
+        this.set2f(this.progEtfSmooth, 'uTexSize', width, height);
+        this.set1f(this.progEtfSmooth, 'uHasLinear', hasLinearFlag);
+        this.set1f(this.progEtfSmooth, 'uIsSignedFbo', isSignedFboFlag);
+        this.set1f(this.progEtfSmooth, 'uRadiusPx', Math.max(1.4, 2.8 * scaleFactor));
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+
+      // 2) Pyramid Downsample 1/2 + Medium Oriented Bilateral Wash -> fboHalf
+      const hw = this.fboHalf!.width;
+      const hh = this.fboHalf!.height;
+      gl.viewport(0, 0, hw, hh);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboHalf!.fbo);
+      gl.useProgram(this.progPyramidHalf);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
-      gl.uniform1i(gl.getUniformLocation(this.progPass1A, 'uSource'), 0);
-      gl.uniform2f(gl.getUniformLocation(this.progPass1A, 'uTexel'), 1 / width, 1 / height);
+      this.set1i(this.progPyramidHalf, 'uSource', 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboEtf!.tex);
+      this.set1i(this.progPyramidHalf, 'uEtf', 1);
+      this.set2f(this.progPyramidHalf, 'uSrcTexel', 1 / width, 1 / height);
+      this.set2f(this.progPyramidHalf, 'uSrcSize', width, height);
+      this.set1f(this.progPyramidHalf, 'uHasLinear', hasLinearFlag);
+      this.set1f(this.progPyramidHalf, 'uIsSignedFbo', isSignedFboFlag);
+      this.set1f(this.progPyramidHalf, 'uEdgeThreshold', effectiveEdgeThresh);
+      this.set1f(this.progPyramidHalf, 'uScaleFactor', scaleFactor);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-      // Pass 1B: Oriented Anisotropic Kuwahara + Directional Wash
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboWash!.fbo);
-      gl.useProgram(this.progPass1B);
+      // 3) Pyramid Downsample 1/4 + Coarse Kuwahara & Broad Anisotropic Wash -> fboQuarter
+      const qw = this.fboQuarter!.width;
+      const qh = this.fboQuarter!.height;
+      gl.viewport(0, 0, qw, qh);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboQuarter!.fbo);
+      gl.useProgram(this.progPyramidQuarter);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboHalf!.tex);
+      this.set1i(this.progPyramidQuarter, 'uHalf', 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboEtf!.tex);
+      this.set1i(this.progPyramidQuarter, 'uEtf', 1);
+      this.set2f(this.progPyramidQuarter, 'uHalfTexel', 1 / hw, 1 / hh);
+      this.set2f(this.progPyramidQuarter, 'uHalfSize', hw, hh);
+      this.set2f(this.progPyramidQuarter, 'uFullSize', width, height);
+      this.set1f(this.progPyramidQuarter, 'uHasLinear', hasLinearFlag);
+      this.set1f(this.progPyramidQuarter, 'uIsSignedFbo', isSignedFboFlag);
+      this.set1f(this.progPyramidQuarter, 'uEffectiveRadius', effectiveRadius);
+      this.set1f(this.progPyramidQuarter, 'uEdgeThreshold', effectiveEdgeThresh);
+      this.set1f(this.progPyramidQuarter, 'uAnisotropy', mode.anisotropyStrength);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      // 4) Edge-Guided Oklab Bilateral Upsample + Local-Variance Merge -> fboFullA
+      gl.viewport(0, 0, width, height);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboFullA!.fbo);
+      gl.useProgram(this.progEdgeUpMerge);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
-      gl.uniform1i(gl.getUniformLocation(this.progPass1B, 'uSource'), 0);
+      this.set1i(this.progEdgeUpMerge, 'uSource', 0);
       gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, this.fboTensor!.tex);
-      gl.uniform1i(gl.getUniformLocation(this.progPass1B, 'uTensor'), 1);
-      gl.uniform2f(gl.getUniformLocation(this.progPass1B, 'uTexel'), 1 / width, 1 / height);
-      gl.uniform1f(gl.getUniformLocation(this.progPass1B, 'uEffectiveRadius'), effectiveRadius);
-      gl.uniform1f(gl.getUniformLocation(this.progPass1B, 'uEdgeThreshold'), effectiveEdgeThresh);
-      gl.uniform1f(gl.getUniformLocation(this.progPass1B, 'uAnisotropy'), mode.anisotropyStrength);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboHalf!.tex);
+      this.set1i(this.progEdgeUpMerge, 'uHalf', 1);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboQuarter!.tex);
+      this.set1i(this.progEdgeUpMerge, 'uQuarter', 2);
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboEtf!.tex);
+      this.set1i(this.progEdgeUpMerge, 'uEtf', 3);
+      this.set2f(this.progEdgeUpMerge, 'uFullTexel', 1 / width, 1 / height);
+      this.set2f(this.progEdgeUpMerge, 'uFullSize', width, height);
+      this.set2f(this.progEdgeUpMerge, 'uHalfSize', hw, hh);
+      this.set2f(this.progEdgeUpMerge, 'uQuarterSize', qw, qh);
+      this.set2f(this.progEdgeUpMerge, 'uQuarterTexel', 1 / qw, 1 / qh);
+      this.set1f(this.progEdgeUpMerge, 'uHasLinear', hasLinearFlag);
+      this.set1f(this.progEdgeUpMerge, 'uDetailPreserve', detailPreserve);
+      this.set1f(this.progEdgeUpMerge, 'uEdgeThreshold', effectiveEdgeThresh);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-      // Pass 2: fBm Domain Warping + Wet-Edge Synthesis
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboWetWash!.fbo);
-      gl.useProgram(this.progPass2);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.fboWash!.tex);
-      gl.uniform1i(gl.getUniformLocation(this.progPass2, 'uWash'), 0);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, this.fboTensor!.tex);
-      gl.uniform1i(gl.getUniformLocation(this.progPass2, 'uTensor'), 1);
-      gl.uniform2f(gl.getUniformLocation(this.progPass2, 'uTexel'), 1 / width, 1 / height);
-      gl.uniform2f(gl.getUniformLocation(this.progPass2, 'uResolution'), width, height);
-      gl.uniform1f(gl.getUniformLocation(this.progPass2, 'uWarpDispPx'), effectiveWarpPx);
-      gl.uniform1f(gl.getUniformLocation(this.progPass2, 'uWarpNoiseScale'), mode.warpNoiseScale);
-      gl.uniform1f(gl.getUniformLocation(this.progPass2, 'uWetEdgeStrength'), effectiveWetEdge);
-      gl.uniform1f(gl.getUniformLocation(this.progPass2, 'uHighlightClip'), mode.highlightClip);
-      gl.uniform1f(gl.getUniformLocation(this.progPass2, 'uWashTransparency'), effectiveWashLift);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
-
-      this.lastPass12Key = pass12Key;
-      this.lastSketchBlurKey = '';
+      this.lastPass1Key = pass1Key;
+      this.lastPass2Key = '';
     }
 
-    // Pass 3: DoG Ink Contours (suppressed when Pass 5 Pigment Liner is active) + Palette 3D LUT + Dark Wash Relief
+    // Pass 2: Wash Physics + Oklab Highlight Reserve + Beer-Lambert Glazing + Warmth-Preserving Harmonization -> fboFullB
     this.uploadLutIfNeeded(gamutModel, gamutKey);
 
+    const effectiveWarpPx =
+      mode.warpDisplacementPx * (0.2 + (settings.wetnessSpread / 100) * 1.45) * Math.max(0.55, scaleFactor * 1.35);
+    const effectiveWetEdge = mode.wetEdgeStrength * (settings.wetEdgeIntensity / 55);
+    const effectiveWashLift = (settings.washTransparency / 100) * 0.15;
     const linerActive = settings.pigmentLiner.enabled;
-    const effectiveInk = linerActive
-      ? 0.0
-      : mode.inkLineStrength * (0.4 + (settings.inkLineStrength / 100) * 0.85);
     const replaceDarkWash =
       linerActive &&
       settings.pigmentLiner.shadowMode === 'contour-with-hatching' &&
@@ -1124,294 +1669,236 @@ export class WebGLWatercolorEngine {
         ? 1.0
         : 0.0;
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboColored!.fbo);
-    gl.useProgram(this.progPass3);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboWetWash!.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progPass3, 'uWetWash'), 0);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboTensor!.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progPass3, 'uTensor'), 1);
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
-    gl.uniform1i(gl.getUniformLocation(this.progPass3, 'uGamutLut'), 2);
-    gl.uniform2f(gl.getUniformLocation(this.progPass3, 'uTexel'), 1 / width, 1 / height);
-    gl.uniform1f(gl.getUniformLocation(this.progPass3, 'uInkLineStrength'), effectiveInk);
-    gl.uniform1f(gl.getUniformLocation(this.progPass3, 'uSatBoost'), mode.saturationBoost);
-    gl.uniform1f(gl.getUniformLocation(this.progPass3, 'uContrastBoost'), mode.contrastBoost);
-    gl.uniform1f(
-      gl.getUniformLocation(this.progPass3, 'uPaletteBlend'),
-      settings.paletteRemapStrength / 100
-    );
-    gl.uniform1f(gl.getUniformLocation(this.progPass3, 'uReplaceDarkWash'), replaceDarkWash);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    const pass2Key = [
+      this.lastPass1Key,
+      gamutKey,
+      effectiveWarpPx.toFixed(2),
+      mode.warpNoiseScale.toFixed(2),
+      effectiveWetEdge.toFixed(3),
+      mode.highlightClip.toFixed(3),
+      effectiveWashLift.toFixed(3),
+      mode.saturationBoost.toFixed(3),
+      mode.contrastBoost.toFixed(3),
+      settings.paletteRemapStrength,
+      replaceDarkWash,
+    ].join('|');
 
-    // Pass 4: Luminance-only Paper Tooth Multiply
-    const effectivePaper = mode.paperStrength * (settings.paperGrain / 45);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboFinal!.fbo);
-    gl.useProgram(this.progPass4);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboColored!.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progPass4, 'uColored'), 0);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboTensor!.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progPass4, 'uTensor'), 1);
-    gl.uniform2f(gl.getUniformLocation(this.progPass4, 'uResolution'), width, height);
-    gl.uniform1f(gl.getUniformLocation(this.progPass4, 'uPaperStrength'), effectivePaper);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    gl.viewport(0, 0, width, height);
+    if (pass2Key !== this.lastPass2Key) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboFullB!.fbo);
+      gl.useProgram(this.progWashPhysics);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboFullA!.tex);
+      this.set1i(this.progWashPhysics, 'uAbstract', 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboEtf!.tex);
+      this.set1i(this.progWashPhysics, 'uEtf', 1);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
+      this.set1i(this.progWashPhysics, 'uGamutLut', 2);
 
-    // Pass 5 (Optional): Waterproof Pigment Liner + Cross-Hatching composite over Pass 4
-    let finalTarget = this.fboFinal!;
-    if (linerActive && settings.debugPass === 4) {
-      this.runPass5Liner(params, false);
-      finalTarget = this.fboLinerFinal!;
+      this.set2f(this.progWashPhysics, 'uTexel', 1 / width, 1 / height);
+      this.set2f(this.progWashPhysics, 'uResolution', width, height);
+      this.set1f(this.progWashPhysics, 'uHasLinear', hasLinearFlag);
+      this.set1f(this.progWashPhysics, 'uScaleFactor', scaleFactor);
+      this.set1f(this.progWashPhysics, 'uWarpDispPx', effectiveWarpPx);
+      this.set1f(this.progWashPhysics, 'uWarpNoiseScale', mode.warpNoiseScale);
+      this.set1f(this.progWashPhysics, 'uWetEdgeStrength', effectiveWetEdge);
+      this.set1f(this.progWashPhysics, 'uHighlightClip', mode.highlightClip);
+      this.set1f(this.progWashPhysics, 'uWashTransparency', effectiveWashLift);
+      this.set1f(this.progWashPhysics, 'uSatBoost', mode.saturationBoost);
+      this.set1f(this.progWashPhysics, 'uContrastBoost', mode.contrastBoost);
+      this.set1f(this.progWashPhysics, 'uPaletteBlend', settings.paletteRemapStrength / 100);
+      this.set1f(this.progWashPhysics, 'uReplaceDarkWash', replaceDarkWash);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      this.lastPass2Key = pass2Key;
     }
 
-    // Readback requested debugPass (default 4 = final composite)
-    const targetFbo =
-      settings.debugPass === 1
-        ? this.fboWash!
-        : settings.debugPass === 2
-        ? this.fboWetWash!
-        : settings.debugPass === 3
-        ? this.fboColored!
-        : finalTarget;
+    // Debug Pass 1 (Abstracted Pyramid) or Pass 2 (Wash Physics without Ink/Paper) -> encode to RGBA8 fboOutput
+    if (settings.debugPass === 1 || settings.debugPass === 2) {
+      const linearSource = settings.debugPass === 1 ? this.fboFullA!.tex : this.fboFullB!.tex;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboOutput!.fbo);
+      gl.useProgram(this.progDebugBlit);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, linearSource);
+      this.set1i(this.progDebugBlit, 'uLinearTex', 0);
+      this.set2f(this.progDebugBlit, 'uTexSize', width, height);
+      this.set1f(this.progDebugBlit, 'uHasLinear', hasLinearFlag);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    } else {
+      // Pass Final (Debug Pass 3 = Wash + FDoG/Hatching without Paper; Debug Pass 4 = Full Composite) -> RGBA8 fboOutput
+      this.runFinalComposite(params, false);
+    }
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo.fbo);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboOutput!.fbo);
     const out = new Uint8Array(width * height * 4);
     gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, out);
-
-    // Guarantee opaque alpha (Pass 3 packs granulation in .a)
-    for (let i = 3; i < out.length; i += 4) {
-      out[i] = 255;
-    }
     return new Uint8ClampedArray(out.buffer);
   }
 
-  private ensureSketchBlur(params: WebGLPassParams, effectiveSigma: number) {
-    const gl = this.gl;
-    const { width, height } = params;
-    const blurKey = `${this.lastPass12Key}|${effectiveSigma.toFixed(3)}`;
-    if (blurKey === this.lastSketchBlurKey) return;
-
-    gl.viewport(0, 0, width, height);
-    gl.bindVertexArray(this.vao);
-
-    // Pass S1: Horizontal Separable Gaussian
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboSketchH!.fbo);
-    gl.useProgram(this.progSketchH);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboWash!.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progSketchH, 'uWash'), 0);
-    gl.uniform2f(gl.getUniformLocation(this.progSketchH, 'uTexel'), 1 / width, 1 / height);
-    gl.uniform1f(gl.getUniformLocation(this.progSketchH, 'uSigma'), effectiveSigma);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-
-    // Pass S2: Vertical Separable Gaussian
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboSketchV!.fbo);
-    gl.useProgram(this.progSketchV);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboSketchH!.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progSketchV, 'uSketchH'), 0);
-    gl.uniform2f(gl.getUniformLocation(this.progSketchV, 'uTexel'), 1 / width, 1 / height);
-    gl.uniform1f(gl.getUniformLocation(this.progSketchV, 'uSigma'), effectiveSigma);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-
-    this.lastSketchBlurKey = blurKey;
-  }
-
-  private getLinerTuning(params: WebGLPassParams) {
-    const { width, height, settings } = params;
-    const mode = resolveModeConfig(params);
-    const nib = settings.pigmentLiner.nibPreset;
-
-    const areaCm2 = Math.max(50, settings.paperWidthCm * settings.paperHeightCm);
-    const paperFineScale = Math.max(0.84, Math.min(1.18, 1.06 - (Math.sqrt(areaCm2) - 20) / 140));
-    const resScale1400 = Math.max(0.45, Math.max(width, height) / 1400);
-    const resScale720 = Math.max(0.75, Math.max(width, height) / 720);
-
-    // Nib mapping: 0.1 (1.0px hairline), 0.3 (1.8px standard), 0.5 (3.0px bold) at 1400px
-    const nibRadius1400 = nib === '0.1' ? 0.25 : nib === '0.3' ? 0.85 : 1.5;
-    const nibRadiusPx = nibRadius1400 * resScale1400 * paperFineScale;
-
-    const nibSigmaMult = nib === '0.1' ? 0.85 : nib === '0.3' ? 1.05 : 1.32;
-    const sigma = Math.max(0.95, Math.min(3.5, mode.xdogSigma * nibSigmaMult * resScale720));
-
-    // Higher nib 0.1 allows finer detail lines; 0.5 focuses on bold main contours
-    const nibThreshOffset = nib === '0.1' ? 0.008 : nib === '0.3' ? 0.0 : -0.012;
-    const threshold = mode.xdogThreshold + nibThreshOffset;
-    const sharpness = mode.xdogSharpness * (nib === '0.1' ? 1.08 : nib === '0.5' ? 0.92 : 1.0);
-
-    const hatchFreq = nib === '0.1' ? 0.185 : nib === '0.3' ? 0.155 : 0.125;
-    const hatchDuty = nib === '0.1' ? 0.77 : nib === '0.3' ? 0.67 : 0.56;
-
-    return {
-      mode,
-      sigma,
-      threshold,
-      sharpness,
-      nibRadiusPx,
-      hatchFreq,
-      hatchDuty,
-    };
-  }
-
-  private runPass5Liner(params: WebGLPassParams, sheetMode: boolean) {
+  private runFinalComposite(params: WebGLPassParams, sheetMode: boolean) {
     const gl = this.gl;
     const { width, height, settings } = params;
     const tuning = this.getLinerTuning(params);
-
-    this.ensureSketchBlur(params, tuning.sigma);
+    const hasLinearFlag = this.capabilities.canLinearFilterHalfFloat ? 1.0 : 0.0;
+    const isSignedFboFlag = this.capabilities.canRenderHalfFloat ? 1.0 : 0.0;
+    const effectivePaper = tuning.mode.paperStrength * (settings.paperGrain / 45);
+    const enableHatching =
+      settings.pigmentLiner.enabled &&
+      settings.pigmentLiner.shadowMode === 'contour-with-hatching'
+        ? 1.0
+        : 0.0;
 
     gl.viewport(0, 0, width, height);
     gl.bindVertexArray(this.vao);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboLinerFinal!.fbo);
-    gl.useProgram(this.progPass5Liner);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboOutput!.fbo);
+    gl.useProgram(this.progFinalFdog);
 
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboFinal!.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progPass5Liner, 'uWatercolor'), 0);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboFullB!.tex);
+    this.set1i(this.progFinalFdog, 'uWash', 0);
 
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboWetWash!.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progPass5Liner, 'uWetWash'), 1);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboFullA!.tex);
+    this.set1i(this.progFinalFdog, 'uAbstract', 1);
 
     gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboSketchV!.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progPass5Liner, 'uSketchBlur'), 2);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboEtf!.tex);
+    this.set1i(this.progFinalFdog, 'uEtf', 2);
 
-    gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboTensor!.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progPass5Liner, 'uTensor'), 3);
-
-    gl.uniform2f(gl.getUniformLocation(this.progPass5Liner, 'uTexel'), 1 / width, 1 / height);
-    gl.uniform2f(gl.getUniformLocation(this.progPass5Liner, 'uResolution'), width, height);
-    gl.uniform1f(gl.getUniformLocation(this.progPass5Liner, 'uSharpness'), tuning.sharpness);
-    gl.uniform1f(gl.getUniformLocation(this.progPass5Liner, 'uThreshold'), tuning.threshold);
-    gl.uniform1f(
-      gl.getUniformLocation(this.progPass5Liner, 'uHighlightSuppress'),
-      tuning.mode.sketchHighlightSuppress
-    );
-    gl.uniform1f(
-      gl.getUniformLocation(this.progPass5Liner, 'uCoherenceBoost'),
-      tuning.mode.sketchCoherenceBoost
-    );
-    gl.uniform1f(gl.getUniformLocation(this.progPass5Liner, 'uNibRadiusPx'), tuning.nibRadiusPx);
-    gl.uniform1f(
-      gl.getUniformLocation(this.progPass5Liner, 'uEnableHatching'),
-      settings.pigmentLiner.shadowMode === 'contour-with-hatching' ? 1.0 : 0.0
-    );
-    gl.uniform1f(gl.getUniformLocation(this.progPass5Liner, 'uHatchFreq'), tuning.hatchFreq);
-    gl.uniform1f(gl.getUniformLocation(this.progPass5Liner, 'uHatchDuty'), tuning.hatchDuty);
-    gl.uniform1f(gl.getUniformLocation(this.progPass5Liner, 'uSheetMode'), sheetMode ? 1.0 : 0.0);
+    this.set2f(this.progFinalFdog, 'uTexel', 1 / width, 1 / height);
+    this.set2f(this.progFinalFdog, 'uResolution', width, height);
+    this.set1f(this.progFinalFdog, 'uHasLinear', hasLinearFlag);
+    this.set1f(this.progFinalFdog, 'uIsSignedFbo', isSignedFboFlag);
+    this.set1f(this.progFinalFdog, 'uScaleFactor', tuning.scaleFactor);
+    this.set1f(this.progFinalFdog, 'uPaperStrength', effectivePaper);
+    this.set1f(this.progFinalFdog, 'uFdogStrength', tuning.fdogStrength);
+    this.set1f(this.progFinalFdog, 'uFdogSigmaC', tuning.fdogSigmaC);
+    this.set1f(this.progFinalFdog, 'uFdogRho', tuning.fdogRho);
+    this.set1f(this.progFinalFdog, 'uFdogSharpness', tuning.fdogSharpness);
+    this.set1f(this.progFinalFdog, 'uHighlightSuppress', tuning.mode.sketchHighlightSuppress);
+    this.set1f(this.progFinalFdog, 'uCoherenceBoost', tuning.mode.sketchCoherenceBoost);
+    this.set1f(this.progFinalFdog, 'uDryBrushSkip', tuning.dryBrushSkip);
+    this.set1f(this.progFinalFdog, 'uEnableHatching', enableHatching);
+    this.set1f(this.progFinalFdog, 'uHatchDensity', tuning.hatchDensity);
+    this.set1f(this.progFinalFdog, 'uHatchStrokeWidth', tuning.hatchStrokeWidth);
+    this.set1f(this.progFinalFdog, 'uIsProxy', params.isInteractiveProxy ? 1.0 : 0.0);
+    this.set1f(this.progFinalFdog, 'uSheetMode', sheetMode ? 1.0 : 0.0);
+    this.set1f(this.progFinalFdog, 'uDebugPass', settings.debugPass);
 
     gl.drawArrays(gl.TRIANGLES, 0, 6);
   }
 
   /**
-   * Renders a pure white-background Pigment Ink & Cross-Hatching tracing sheet for export.
+   * Renders a pure white-background Pigment Ink & Aperiodic Cross-Hatching tracing sheet for export.
    */
   public renderLinerSheet(params: WebGLPassParams): Uint8ClampedArray {
+    if (this.isContextLostState()) {
+      throw new Error('WebGL2 context lost');
+    }
     const gl = this.gl;
     const { width, height } = params;
-    if (!this.fboWash || !this.fboTensor || this.fboW !== width || this.fboH !== height) {
+    if (!this.fboFullA || !this.fboEtf || this.fboW !== width || this.fboH !== height) {
       throw new Error('renderLinerSheet must be called after render() for matching dimensions');
     }
 
-    this.runPass5Liner(params, true);
+    this.runFinalComposite(params, true);
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboLinerFinal!.fbo);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboOutput!.fbo);
     const out = new Uint8Array(width * height * 4);
     gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, out);
     return new Uint8ClampedArray(out.buffer);
   }
 
   /**
-   * Renders the XDoG watercolor underdrawing using Pass 1 smoothed wash (fboWash)
-   * and structure tensor (fboTensor) already populated by render().
+   * Renders the ETF flow-guided underdrawing using Pass 1 abstracted Oklab lightness (fboFullA)
+   * and smoothed ETF (fboEtf) populated by render(), leaving all Pass 1/Pass 2 caches intact.
    */
   public renderSketch(params: WebGLPassParams): Uint8ClampedArray {
+    if (this.isContextLostState()) {
+      throw new Error('WebGL2 context lost');
+    }
     const gl = this.gl;
     const { width, height, settings } = params;
     const mode = resolveModeConfig(params);
 
-    if (!this.fboWash || !this.fboTensor || this.fboW !== width || this.fboH !== height) {
+    if (!this.fboFullA || !this.fboEtf || !this.fboOutput || this.fboW !== width || this.fboH !== height) {
       throw new Error('renderSketch must be called after render() for matching dimensions');
     }
 
-    gl.viewport(0, 0, width, height);
-    gl.bindVertexArray(this.vao);
-
-    const resScale = Math.max(width, height) / 720;
+    const scaleFactor = Math.max(width, height) / 1120;
     const areaCm2 = Math.max(50, settings.paperWidthCm * settings.paperHeightCm);
     const paperSimplifyRatio = Math.max(0.82, Math.min(1.55, 1.32 - (Math.sqrt(areaCm2) - 14) / 55));
     const userSimplify = 0.68 + (settings.sketchSimplification / 100) * 1.15;
-    const effectiveSigma = Math.max(
-      0.95,
-      Math.min(3.8, mode.xdogSigma * paperSimplifyRatio * userSimplify * Math.max(0.75, resScale))
-    );
+    const effectiveSigma = clamp(mode.xdogSigma * paperSimplifyRatio * userSimplify, 0.85, 3.2);
     const effectiveThresh =
       mode.xdogThreshold +
       ((settings.sketchSensitivity - 55) / 100) * 0.025 -
       ((settings.sketchSimplification - 52) / 100) * 0.016;
     const weight = 0.28 + (settings.sketchWeight / 100) * 0.85;
+    const hasLinearFlag = this.capabilities.canLinearFilterHalfFloat ? 1.0 : 0.0;
+    const isSignedFboFlag = this.capabilities.canRenderHalfFloat ? 1.0 : 0.0;
 
-    this.ensureSketchBlur(params, effectiveSigma);
+    gl.viewport(0, 0, width, height);
+    gl.bindVertexArray(this.vao);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboOutput.fbo);
+    gl.useProgram(this.progSketch);
 
-    // Pass S3: XDoG + Coherence + 3-Step Shadow Boundary + Graphite Paper Tooth
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboSketchFinal!.fbo);
-    gl.useProgram(this.progSketchFinal);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboSketchV!.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progSketchFinal, 'uSketchBlur'), 0);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboFullA.tex);
+    this.set1i(this.progSketch, 'uAbstract', 0);
+
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboTensor.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progSketchFinal, 'uTensor'), 1);
-    gl.uniform2f(gl.getUniformLocation(this.progSketchFinal, 'uTexel'), 1 / width, 1 / height);
-    gl.uniform2f(gl.getUniformLocation(this.progSketchFinal, 'uResolution'), width, height);
-    gl.uniform1f(gl.getUniformLocation(this.progSketchFinal, 'uSharpness'), mode.xdogSharpness);
-    gl.uniform1f(gl.getUniformLocation(this.progSketchFinal, 'uThreshold'), effectiveThresh);
-    gl.uniform1f(gl.getUniformLocation(this.progSketchFinal, 'uWeight'), weight);
-    gl.uniform1f(
-      gl.getUniformLocation(this.progSketchFinal, 'uHighlightSuppress'),
-      mode.sketchHighlightSuppress
-    );
-    gl.uniform1f(
-      gl.getUniformLocation(this.progSketchFinal, 'uCoherenceBoost'),
-      mode.sketchCoherenceBoost
-    );
-    gl.uniform1f(
-      gl.getUniformLocation(this.progSketchFinal, 'uShadowBoundary'),
-      settings.sketchShadowBoundary ? 1.0 : 0.0
-    );
-    gl.uniform1f(
-      gl.getUniformLocation(this.progSketchFinal, 'uPencilTexture'),
-      settings.sketchPencilTexture ? 1.0 : 0.0
-    );
+    gl.bindTexture(gl.TEXTURE_2D, this.fboEtf.tex);
+    this.set1i(this.progSketch, 'uEtf', 1);
+
+    this.set2f(this.progSketch, 'uTexel', 1 / width, 1 / height);
+    this.set2f(this.progSketch, 'uResolution', width, height);
+    this.set1f(this.progSketch, 'uHasLinear', hasLinearFlag);
+    this.set1f(this.progSketch, 'uIsSignedFbo', isSignedFboFlag);
+    this.set1f(this.progSketch, 'uScaleFactor', scaleFactor);
+    this.set1f(this.progSketch, 'uSigma', effectiveSigma);
+    this.set1f(this.progSketch, 'uSharpness', mode.xdogSharpness);
+    this.set1f(this.progSketch, 'uThreshold', effectiveThresh);
+    this.set1f(this.progSketch, 'uWeight', weight);
+    this.set1f(this.progSketch, 'uHighlightSuppress', mode.sketchHighlightSuppress);
+    this.set1f(this.progSketch, 'uCoherenceBoost', mode.sketchCoherenceBoost);
+    this.set1f(this.progSketch, 'uShadowBoundary', settings.sketchShadowBoundary ? 1.0 : 0.0);
+    this.set1f(this.progSketch, 'uPencilTexture', settings.sketchPencilTexture ? 1.0 : 0.0);
+
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboSketchFinal!.fbo);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboOutput.fbo);
     const out = new Uint8Array(width * height * 4);
     gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, out);
     return new Uint8ClampedArray(out.buffer);
   }
 
   public dispose() {
+    this.canvas.removeEventListener('webglcontextlost', this.handleContextLostBound, false);
+    this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestoredBound, false);
+
     const gl = this.gl;
-    gl.deleteProgram(this.progPass1A);
-    gl.deleteProgram(this.progPass1B);
-    gl.deleteProgram(this.progPass2);
-    gl.deleteProgram(this.progPass3);
-    gl.deleteProgram(this.progPass4);
-    gl.deleteProgram(this.progSketchH);
-    gl.deleteProgram(this.progSketchV);
-    gl.deleteProgram(this.progSketchFinal);
-    gl.deleteProgram(this.progPass5Liner);
+    this.destroyFboPool();
+    gl.deleteProgram(this.progEtfInit);
+    gl.deleteProgram(this.progEtfSmooth);
+    gl.deleteProgram(this.progPyramidHalf);
+    gl.deleteProgram(this.progPyramidQuarter);
+    gl.deleteProgram(this.progEdgeUpMerge);
+    gl.deleteProgram(this.progWashPhysics);
+    gl.deleteProgram(this.progFinalFdog);
+    gl.deleteProgram(this.progSketch);
+    gl.deleteProgram(this.progDebugBlit);
     gl.deleteTexture(this.srcTex);
     gl.deleteTexture(this.lutTex);
     gl.deleteBuffer(this.vbo);
     gl.deleteVertexArray(this.vao);
   }
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return v < min ? min : v > max ? max : v;
 }
 
 export function recommendStylePresetForImage(

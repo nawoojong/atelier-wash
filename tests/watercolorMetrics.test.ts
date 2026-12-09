@@ -202,3 +202,135 @@ describe('Hybrid Watercolor Parameter Optimizer (LHS + Nelder-Mead)', () => {
     expect(result.improvementPercent).toBeGreaterThan(75);
   });
 });
+
+import modePresetsJson from '../src/config/mode_presets.json';
+import { STANDARD_PIGMENTS } from '../src/data/pigments';
+import { WatercolorSettings } from '../src/types/studio';
+import {
+  buildPaletteGamutModel,
+  harmonizeOklabColor,
+  oklabToSrgb,
+  srgbToOklab,
+} from '../src/utils/colorScience';
+import { runWatercolorPipelineRaw } from '../src/utils/watercolorEngine';
+
+describe('v2.0 Engine Contracts (Oklab, Warmth Preservation, Mode Presets, CPU Fallback)', () => {
+  it('roundtrips sRGB <-> Oklab accurately across warm, neutral, and shadow colors', () => {
+    const samples: Array<[number, number, number]> = [
+      [250, 249, 247],
+      [210, 128, 62],
+      [34, 48, 72],
+      [24, 24, 26],
+      [140, 185, 110],
+    ];
+    for (const [r, g, b] of samples) {
+      const [L, a, ob] = srgbToOklab(r, g, b);
+      const [rr, gg, bb] = oklabToSrgb(L, a, ob);
+      expect(Math.abs(rr - r)).toBeLessThanOrEqual(2);
+      expect(Math.abs(gg - g)).toBeLessThanOrEqual(2);
+      expect(Math.abs(bb - b)).toBeLessThanOrEqual(2);
+    }
+  });
+
+  it('harmonizeOklabColor preserves Lightness L and guards against cold blue drift', () => {
+    const warmOchre: [number, number, number] = [212, 162, 88];
+    const coldBlueLut: [number, number, number] = [52, 96, 198];
+    const [origL, , origB] = srgbToOklab(...warmOchre);
+
+    const [hr, hg, hb] = harmonizeOklabColor(
+      warmOchre[0],
+      warmOchre[1],
+      warmOchre[2],
+      coldBlueLut,
+      0.8
+    );
+    const [newL, , newB] = srgbToOklab(hr, hg, hb);
+
+    expect(Math.abs(newL - origL)).toBeLessThan(0.03);
+    expect(newB - origB).toBeGreaterThanOrEqual(-0.02);
+    expect(newB).toBeGreaterThan(-0.02);
+  });
+
+  it('keeps backward-compatible schema across all 6 modes in mode_presets.json', () => {
+    const requiredKeys = [
+      'smoothRadiusPx',
+      'edgeThreshold',
+      'anisotropyStrength',
+      'warpDisplacementPx',
+      'warpNoiseScale',
+      'wetEdgeStrength',
+      'inkLineStrength',
+      'saturationBoost',
+      'contrastBoost',
+      'highlightClip',
+      'paperStrength',
+      'xdogSigma',
+      'xdogSharpness',
+      'xdogThreshold',
+      'sketchHighlightSuppress',
+      'sketchCoherenceBoost',
+    ] as const;
+
+    const presets = modePresetsJson as Record<string, Record<string, number>>;
+    for (const modeId of ['standard', 'landscape', 'portrait', 'botanical', 'food', 'urban']) {
+      expect(presets[modeId]).toBeDefined();
+      for (const k of requiredKeys) {
+        expect(typeof presets[modeId][k]).toBe('number');
+        expect(Number.isFinite(presets[modeId][k])).toBe(true);
+      }
+    }
+  });
+
+  it('runs streamlined CPU fallback cleanly with and without pigment liner enabled', () => {
+    const w = 48;
+    const h = 36;
+    const src = makeStructuredTestImage(w, h);
+    const gamut = buildPaletteGamutModel(STANDARD_PIGMENTS.slice(0, 8));
+    const settings: WatercolorSettings = {
+      stylePresetId: 'urban',
+      paperPresetId: 'f4',
+      paperWidthCm: 33.3,
+      paperHeightCm: 24.2,
+      aspectFitMode: 'original',
+      cmGridStepCm: 2,
+      simplificationPresetId: 'balanced',
+      simplificationScale: 2,
+      preExposure: 0,
+      preContrast: 0,
+      preWarmth: 0,
+      preShadowLift: 28,
+      preHighlightCompress: 24,
+      preLocalContrast: 22,
+      preAutoWhiteBalance: false,
+      detailOffset: 0,
+      brushOffset: 0,
+      wetnessSpread: 50,
+      washTransparency: 24,
+      wetEdgeIntensity: 55,
+      paperGrain: 45,
+      inkLineStrength: 65,
+      paletteRemapStrength: 58,
+      pigmentLiner: {
+        enabled: true,
+        nibPreset: '0.3',
+        shadowMode: 'contour-with-hatching',
+        replaceDarkWashWithHatch: true,
+      },
+      debugPass: 4,
+      valueSteps: 5,
+      sketchSensitivity: 55,
+      sketchSimplification: 52,
+      sketchWeight: 74,
+      sketchShadowBoundary: false,
+      sketchPencilTexture: true,
+    };
+
+    const res = runWatercolorPipelineRaw(src, w, h, settings, gamut);
+    expect(res.watercolorBuffer.length).toBe(w * h * 4);
+    expect(res.sketchBuffer.length).toBe(w * h * 4);
+    expect(res.linerSheetBuffer?.length).toBe(w * h * 4);
+    expect(res.washSteps).toHaveLength(4);
+    expect(res.dominantSwatches.length).toBeGreaterThan(0);
+  });
+});
+
