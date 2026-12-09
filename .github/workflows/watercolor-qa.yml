@@ -1,0 +1,71 @@
+name: Watercolor Engine QA & Visual Regression
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "package.json"
+      - ".github/workflows/watercolor-qa.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "package.json"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  watercolor-qa:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund || {
+              echo "package-lock.json is out of sync; falling back to clean npm install..."
+              rm -f package-lock.json
+              npm install --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
+            }
+          else
+            npm install --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
+          fi
+
+      - name: TypeScript typecheck (lint)
+        run: npm run lint
+
+      - name: Unit tests (4-Metric Loss & Hybrid Optimizer)
+        run: npm test
+
+      - name: Install Playwright Chromium for headless WebGL2
+        run: npx playwright install chromium --with-deps
+
+      - name: Run headless WebGL2 visual regression & generate 4-panel HTML report
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -n "${GEMINI_API_KEY}" ]; then
+            npm run test:watercolor -- --ai-judge
+          else
+            npm run test:watercolor
+          fi
+
+      - name: Upload 4-panel visual QA HTML report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: watercolor-qa-report
+          path: tests/reports/
+          retention-days: 14

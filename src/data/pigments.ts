@@ -5,7 +5,9 @@ import {
   Pigment,
   SampleScene,
   SimplificationPreset,
+  WatercolorModeId,
 } from '../types/studio';
+import modePresetsJson from '../config/mode_presets.json';
 import sampleBotanicalImg from '../assets/images/sample_botanical_still_life_1796745160956.jpg';
 import sampleCoastalImg from '../assets/images/sample_coastal_harbor_1796745163376.jpg';
 import sampleUrbanImg from '../assets/images/sample_urban_alley_1796745162351.jpg';
@@ -175,7 +177,20 @@ export const SIMPLIFICATION_PRESETS: SimplificationPreset[] = [
   },
 ];
 
-export const MODE_SHADER_CONFIGS: ModeShaderConfig[] = [
+type ModeNumericPreset = Omit<
+  ModeShaderConfig,
+  'id' | 'label' | 'subtitle' | 'recommendTag' | 'guideHintKo'
+>;
+
+const MODE_PRESETS = modePresetsJson as Record<WatercolorModeId, ModeNumericPreset>;
+
+const MODE_META: Array<{
+  id: WatercolorModeId;
+  label: string;
+  subtitle: string;
+  recommendTag: string;
+  guideHintKo: string;
+}> = [
   {
     id: 'standard',
     label: '표준 수채화',
@@ -183,22 +198,6 @@ export const MODE_SHADER_CONFIGS: ModeShaderConfig[] = [
     recommendTag: '범용 / 표준',
     guideHintKo:
       '맑은 물로 밝은 면을 먼저 정리한 뒤, 마른 화면 위에 중간 톤 색면과 어두운 포인트를 자연스럽게 쌓아 보세요.',
-    smoothRadiusPx: 5.0,
-    edgeThreshold: 0.14,
-    anisotropyStrength: 0.45,
-    warpDisplacementPx: 1.5,
-    warpNoiseScale: 45.0,
-    wetEdgeStrength: 0.22,
-    inkLineStrength: 0.12,
-    saturationBoost: 1.05,
-    contrastBoost: 1.02,
-    highlightClip: 0.95,
-    paperStrength: 0.16,
-    xdogSigma: 1.35,
-    xdogSharpness: 18.0,
-    xdogThreshold: 0.962,
-    sketchHighlightSuppress: 0.25,
-    sketchCoherenceBoost: 0.45,
   },
   {
     id: 'landscape',
@@ -207,22 +206,6 @@ export const MODE_SHADER_CONFIGS: ModeShaderConfig[] = [
     recommendTag: '풍경 / 하늘',
     guideHintKo:
       '하늘과 원경 종이에 맑은 물을 먼저 칠해 젖은 상태(Wet-on-Wet)로 번지게 두고, 근경만 마른 뒤 또렷하게 묘사하세요.',
-    smoothRadiusPx: 8.0,
-    edgeThreshold: 0.08,
-    anisotropyStrength: 0.30,
-    warpDisplacementPx: 4.2,
-    warpNoiseScale: 85.0,
-    wetEdgeStrength: 0.28,
-    inkLineStrength: 0.0,
-    saturationBoost: 1.02,
-    contrastBoost: 1.0,
-    highlightClip: 0.94,
-    paperStrength: 0.18,
-    xdogSigma: 1.75,
-    xdogSharpness: 15.0,
-    xdogThreshold: 0.948,
-    sketchHighlightSuppress: 0.72,
-    sketchCoherenceBoost: 0.55,
   },
   {
     id: 'portrait',
@@ -231,22 +214,6 @@ export const MODE_SHADER_CONFIGS: ModeShaderConfig[] = [
     recommendTag: '인물',
     guideHintKo:
       '피부 톤은 물기를 적당히 조절해 얼룩을 피하고, 눈·입술 등 어두운 악센트는 종이가 완전히 마른 뒤 얹으세요.',
-    smoothRadiusPx: 4.5,
-    edgeThreshold: 0.24,
-    anisotropyStrength: 0.40,
-    warpDisplacementPx: 0.6,
-    warpNoiseScale: 30.0,
-    wetEdgeStrength: 0.06,
-    inkLineStrength: 0.08,
-    saturationBoost: 1.0,
-    contrastBoost: 1.0,
-    highlightClip: 0.96,
-    paperStrength: 0.12,
-    xdogSigma: 1.30,
-    xdogSharpness: 17.0,
-    xdogThreshold: 0.958,
-    sketchHighlightSuppress: 0.65,
-    sketchCoherenceBoost: 0.50,
   },
   {
     id: 'botanical',
@@ -255,22 +222,6 @@ export const MODE_SHADER_CONFIGS: ModeShaderConfig[] = [
     recommendTag: '꽃 / 식물',
     guideHintKo:
       '꽃잎의 가장 밝은 하이라이트는 종이 흰색으로 남기고, 잎맥 방향을 따라 붓끝을 세워 터치하세요.',
-    smoothRadiusPx: 3.5,
-    edgeThreshold: 0.20,
-    anisotropyStrength: 0.65,
-    warpDisplacementPx: 2.0,
-    warpNoiseScale: 35.0,
-    wetEdgeStrength: 0.25,
-    inkLineStrength: 0.22,
-    saturationBoost: 1.15,
-    contrastBoost: 1.04,
-    highlightClip: 0.92,
-    paperStrength: 0.16,
-    xdogSigma: 1.20,
-    xdogSharpness: 20.0,
-    xdogThreshold: 0.966,
-    sketchHighlightSuppress: 0.25,
-    sketchCoherenceBoost: 0.50,
   },
   {
     id: 'food',
@@ -279,22 +230,6 @@ export const MODE_SHADER_CONFIGS: ModeShaderConfig[] = [
     recommendTag: '음식 / 정물',
     guideHintKo:
       '음식의 윤기와 반사광(하이라이트) 영역을 칠하지 않고 남겨야 신선하고 먹음직스러운 질감이 살아납니다.',
-    smoothRadiusPx: 2.5,
-    edgeThreshold: 0.28,
-    anisotropyStrength: 0.25,
-    warpDisplacementPx: 0.5,
-    warpNoiseScale: 25.0,
-    wetEdgeStrength: 0.14,
-    inkLineStrength: 0.0,
-    saturationBoost: 1.18,
-    contrastBoost: 1.10,
-    highlightClip: 0.90,
-    paperStrength: 0.14,
-    xdogSigma: 1.25,
-    xdogSharpness: 19.0,
-    xdogThreshold: 0.964,
-    sketchHighlightSuppress: 0.20,
-    sketchCoherenceBoost: 0.40,
   },
   {
     id: 'urban',
@@ -303,24 +238,13 @@ export const MODE_SHADER_CONFIGS: ModeShaderConfig[] = [
     recommendTag: '건축 / 어반',
     guideHintKo:
       '방수 펜이나 연필로 주요 건축 구조선을 먼저 잡은 뒤, 선 밖으로 살짝 넘치듯 가볍게 담채를 올리세요.',
-    smoothRadiusPx: 7.0,
-    edgeThreshold: 0.15,
-    anisotropyStrength: 0.50,
-    warpDisplacementPx: 2.5,
-    warpNoiseScale: 55.0,
-    wetEdgeStrength: 0.38,
-    inkLineStrength: 0.72,
-    saturationBoost: 0.92,
-    contrastBoost: 1.05,
-    highlightClip: 0.93,
-    paperStrength: 0.18,
-    xdogSigma: 1.05,
-    xdogSharpness: 24.0,
-    xdogThreshold: 0.976,
-    sketchHighlightSuppress: 0.05,
-    sketchCoherenceBoost: 0.75,
   },
 ];
+
+export const MODE_SHADER_CONFIGS: ModeShaderConfig[] = MODE_META.map((meta) => ({
+  ...meta,
+  ...MODE_PRESETS[meta.id],
+}));
 
 export const STYLE_PRESETS = MODE_SHADER_CONFIGS;
 

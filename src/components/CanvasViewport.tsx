@@ -889,6 +889,14 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             </span>
             <span aria-hidden="true">·</span>
             <span>{activeStylePreset.label}</span>
+            {settings.pigmentLiner.enabled && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-medium text-zinc-700">
+                  라이너 {settings.pigmentLiner.nibPreset}mm
+                </span>
+              </>
+            )}
             <span aria-hidden="true">·</span>
             <span>활성 물감 {activePigmentCount}색</span>
             {sizeMetrics && (

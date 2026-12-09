@@ -365,7 +365,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             >
               <span className="flex items-center gap-2">
                 <FileImage className="h-4 w-4 text-zinc-500" />
-                수채화 변환 이미지만 저장
+                {settings.pigmentLiner.enabled
+                  ? '수채화 + 피그먼트 라이너 완성본 저장'
+                  : '수채화 변환 이미지만 저장'}
               </span>
               <Download className="h-4 w-4 text-zinc-400" />
             </button>
@@ -393,6 +395,22 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               </span>
               <Download className="h-4 w-4 text-zinc-400" />
             </button>
+
+            {settings.pigmentLiner.enabled && outputs.linerSheetData && (
+              <button
+                type="button"
+                onClick={() =>
+                  downloadImageData(outputs.linerSheetData!, 'pigment-liner-sheet.png')
+                }
+                className="flex items-center justify-between rounded-xl border border-[#1D4ED8]/30 bg-[#1D4ED8]/5 px-4 py-2.5 text-xs font-semibold text-[#1D4ED8] hover:bg-[#1D4ED8]/10"
+              >
+                <span className="flex items-center gap-2">
+                  <FileImage className="h-4 w-4 text-[#1D4ED8]" />
+                  피그먼트 잉크 선화 & 해칭 전용 시트 (흰 배경)
+                </span>
+                <Download className="h-4 w-4 text-[#1D4ED8]" />
+              </button>
+            )}
           </div>
         </div>
       </div>

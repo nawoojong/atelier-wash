@@ -17,6 +17,7 @@ export interface WorkerRequest {
   precomputedAdjustedBuffer?: ArrayBuffer;
   precomputedWatercolorBuffer?: ArrayBuffer;
   precomputedSketchBuffer?: ArrayBuffer;
+  precomputedLinerSheetBuffer?: ArrayBuffer;
 }
 
 export interface WorkerResponse {
@@ -39,6 +40,7 @@ self.onmessage = (e: MessageEvent<WorkerRequest>) => {
     precomputedAdjustedBuffer,
     precomputedWatercolorBuffer,
     precomputedSketchBuffer,
+    precomputedLinerSheetBuffer,
   } = e.data;
 
   const signature = activePigments.map((p) => `${p.id}:${p.hex}`).join('|');
@@ -69,7 +71,8 @@ self.onmessage = (e: MessageEvent<WorkerRequest>) => {
     cachedGamutModel,
     precomputedAdjustedBuffer ? workingData : undefined,
     precomputedWatercolorBuffer ? new Uint8ClampedArray(precomputedWatercolorBuffer) : undefined,
-    precomputedSketchBuffer ? new Uint8ClampedArray(precomputedSketchBuffer) : undefined
+    precomputedSketchBuffer ? new Uint8ClampedArray(precomputedSketchBuffer) : undefined,
+    precomputedLinerSheetBuffer ? new Uint8ClampedArray(precomputedLinerSheetBuffer) : undefined
   );
 
   const transferables: Transferable[] = [
@@ -80,6 +83,9 @@ self.onmessage = (e: MessageEvent<WorkerRequest>) => {
     ...result.stepMaskBuffers.map((b) => b.buffer),
     ...result.isolatedMaskBuffers.map((b) => b.buffer),
   ];
+  if (result.linerSheetBuffer) {
+    transferables.push(result.linerSheetBuffer.buffer);
+  }
 
   const payload: WorkerResponse = { jobId, result };
   self.postMessage(payload, { transfer: transferables });

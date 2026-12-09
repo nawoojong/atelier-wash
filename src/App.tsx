@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   ChevronDown,
   Download,
+  FlaskConical,
   Layers,
   Palette,
   SlidersHorizontal,
@@ -14,6 +15,10 @@ import { GuideAndStepsPanel } from './components/GuideAndStepsPanel';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PaletteMixingPanel } from './components/PaletteMixingPanel';
 import { SizeBrushPanel } from './components/SizeBrushPanel';
+
+const LazyWatercolorQaModal = lazy(() =>
+  import('./components/WatercolorQaModal').then((m) => ({ default: m.WatercolorQaModal }))
+);
 import {
   PALETTE_PRESETS,
   SAMPLE_SCENES,
@@ -23,6 +28,7 @@ import {
 import {
   GridOverlayMode,
   MixingRecipe,
+  ModeShaderConfig,
   Pigment,
   SampleScene,
   StudioViewMode,
@@ -72,6 +78,12 @@ const DEFAULT_SETTINGS: WatercolorSettings = {
   paperGrain: 45,
   inkLineStrength: 65,
   paletteRemapStrength: 58,
+  pigmentLiner: {
+    enabled: false,
+    nibPreset: '0.3',
+    shadowMode: 'contour-with-hatching',
+    replaceDarkWashWithHatch: true,
+  },
   debugPass: 4,
   valueSteps: 5,
   sketchSensitivity: 55,
@@ -154,6 +166,16 @@ export default function App() {
     if (typeof window === 'undefined') return false;
     return new URLSearchParams(window.location.search).get('debug') === '1';
   }, []);
+
+  const isQaQuery = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('qa') === '1';
+  }, []);
+
+  const [isQaOpen, setIsQaOpen] = useState(false);
+  const [qaModeOverrides, setQaModeOverrides] = useState<
+    Partial<Record<StylePresetId, Partial<ModeShaderConfig>>>
+  >({});
 
   // Source Image State (up to 1400px max working buffer)
   const [activeSampleId, setActiveSampleId] = useState<string | null>(SAMPLE_SCENES[0].id);
@@ -295,6 +317,10 @@ export default function App() {
         const thumbSettings: WatercolorSettings = {
           ...DEFAULT_SETTINGS,
           stylePresetId: preset.id,
+          pigmentLiner: {
+            ...DEFAULT_SETTINGS.pigmentLiner,
+            enabled: preset.id === 'urban',
+          },
           debugPass: 4,
         };
         const outBuf = webglEngineRef.current.render(
@@ -414,6 +440,7 @@ export default function App() {
 
       let glWatercolor: Uint8ClampedArray | undefined;
       let glSketch: Uint8ClampedArray | undefined;
+      let glLinerSheet: Uint8ClampedArray | undefined;
       if (webglEngineRef.current) {
         try {
           const metrics = computeSizeMetrics(settings);
@@ -437,6 +464,7 @@ export default function App() {
             height: fitted.height,
             brushScaleRatio: metrics.brushScaleRatio,
             settings,
+            modeOverride: qaModeOverrides[settings.stylePresetId],
           };
 
           glWatercolor = webglEngineRef.current.render(
@@ -445,12 +473,16 @@ export default function App() {
             gamutModel,
             gamutSignature
           );
+          if (settings.pigmentLiner.enabled) {
+            glLinerSheet = webglEngineRef.current.renderLinerSheet(passParams);
+          }
           glSketch = webglEngineRef.current.renderSketch(passParams);
         } catch {
           webglEngineRef.current = null;
           setIsWebGL2Supported(false);
           glWatercolor = undefined;
           glSketch = undefined;
+          glLinerSheet = undefined;
         }
       }
 
@@ -458,9 +490,11 @@ export default function App() {
         const adjCopy = adjusted.slice().buffer;
         const wcCopy = glWatercolor ? glWatercolor.slice().buffer : undefined;
         const skCopy = glSketch ? glSketch.slice().buffer : undefined;
+        const lsCopy = glLinerSheet ? glLinerSheet.slice().buffer : undefined;
         const transferList: Transferable[] = [adjCopy];
         if (wcCopy) transferList.push(wcCopy);
         if (skCopy) transferList.push(skCopy);
+        if (lsCopy) transferList.push(lsCopy);
 
         const msg: WorkerRequest = {
           jobId: nextJob,
@@ -473,6 +507,7 @@ export default function App() {
           precomputedAdjustedBuffer: adjCopy,
           precomputedWatercolorBuffer: wcCopy,
           precomputedSketchBuffer: skCopy,
+          precomputedLinerSheetBuffer: lsCopy,
         };
         workerRef.current.postMessage(msg, { transfer: transferList });
       } else {
@@ -484,7 +519,8 @@ export default function App() {
           gamutModel,
           adjusted,
           glWatercolor,
-          glSketch
+          glSketch,
+          glLinerSheet
         );
         if (nextJob >= jobIdRef.current) {
           setOutputs(hydratePipelineOutputs(raw));
@@ -511,9 +547,22 @@ export default function App() {
       window.clearTimeout(proxyTimer);
       window.clearTimeout(hqTimer);
     };
-  }, [sourceImageData, sourceVersion, settings, activePigments, gamutModel, gamutSignature]);
+  }, [
+    sourceImageData,
+    sourceVersion,
+    settings,
+    activePigments,
+    gamutModel,
+    gamutSignature,
+    qaModeOverrides,
+  ]);
+
+  const autoLinerByUrbanRef = useRef<boolean>(false);
 
   const handleUpdateSettings = (patch: Partial<WatercolorSettings>) => {
+    if (patch.pigmentLiner !== undefined) {
+      autoLinerByUrbanRef.current = false;
+    }
     setSettings((prev) => ({ ...prev, ...patch }));
   };
 
@@ -523,10 +572,24 @@ export default function App() {
     if (presetId !== settings.stylePresetId) {
       setPreviousStyleId(settings.stylePresetId);
     }
-    setSettings((prev) => ({
-      ...prev,
-      stylePresetId: presetId,
-    }));
+    setSettings((prev) => {
+      let nextLiner = prev.pigmentLiner;
+      if (presetId === 'urban') {
+        if (!prev.pigmentLiner.enabled) {
+          autoLinerByUrbanRef.current = true;
+          nextLiner = { ...prev.pigmentLiner, enabled: true };
+        }
+      } else if (autoLinerByUrbanRef.current) {
+        autoLinerByUrbanRef.current = false;
+        nextLiner = { ...prev.pigmentLiner, enabled: false };
+      }
+
+      return {
+        ...prev,
+        stylePresetId: presetId,
+        pigmentLiner: nextLiner,
+      };
+    });
   };
 
   const handleSwapPreviousStyle = () => {
@@ -788,6 +851,23 @@ export default function App() {
           isMobileSheetOpen ? 'hidden lg:block' : 'block'
         }`}
       >
+        {isQaQuery && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs">
+            <div className="flex items-center gap-2 text-blue-950">
+              <FlaskConical className="h-4 w-4 text-[#1D4ED8]" />
+              <span className="font-semibold">
+                개발자 수채화 품질 QA 스튜디오 활성화 (?qa=1)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsQaOpen(true)}
+              className="rounded-lg bg-[#1D4ED8] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-700"
+            >
+              4분할 비교 · 자동 최적화 열기
+            </button>
+          </div>
+        )}
         {isDebugQuery && (
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs">
             <span className="font-semibold text-amber-900">
@@ -975,6 +1055,30 @@ export default function App() {
         settings={settings}
         gridMode={gridMode}
       />
+
+      {isQaQuery && (
+        <Suspense fallback={null}>
+          <LazyWatercolorQaModal
+            isOpen={isQaOpen}
+            onClose={() => setIsQaOpen(false)}
+            studioSourceImageData={sourceImageData}
+            studioSettings={settings}
+            gamutModel={gamutModel}
+            gamutSignature={gamutSignature}
+            activeOverrides={qaModeOverrides}
+            onApplyModeOverride={(modeId, patch) => {
+              setQaModeOverrides((prev) => ({ ...prev, [modeId]: patch }));
+            }}
+            onResetModeOverride={(modeId) => {
+              setQaModeOverrides((prev) => {
+                const next = { ...prev };
+                delete next[modeId];
+                return next;
+              });
+            }}
+          />
+        </Suspense>
+      )}
 
       <OfflineIndicator />
     </div>

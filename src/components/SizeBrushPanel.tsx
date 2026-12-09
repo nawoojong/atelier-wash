@@ -5,6 +5,7 @@ import {
   ChevronDown,
   Crop,
   Layers,
+  PenTool,
   Ruler,
   SlidersHorizontal,
   Sparkles,
@@ -16,6 +17,8 @@ import {
   SIMPLIFICATION_PRESETS,
 } from '../data/pigments';
 import {
+  LinerNibPreset,
+  LinerShadowMode,
   PaperAspectFitMode,
   SimplificationPresetId,
   SizeMetrics,
@@ -149,6 +152,135 @@ export const SizeBrushPanel: React.FC<SizeBrushPanelProps> = ({
               </button>
             );
           })}
+        </div>
+
+        {/* Progressive Disclosure: Waterproof Pigment Liner & Cross-Hatching */}
+        <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <PenTool className="h-3.5 w-3.5 text-[#1D4ED8]" />
+              <span className="text-xs font-semibold text-zinc-900">
+                피그먼트 라이너 (방수 펜화)
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.pigmentLiner.enabled}
+              onClick={() =>
+                onUpdate({
+                  pigmentLiner: {
+                    ...settings.pigmentLiner,
+                    enabled: !settings.pigmentLiner.enabled,
+                  },
+                })
+              }
+              className={`inline-flex min-w-[54px] items-center justify-center rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                settings.pigmentLiner.enabled
+                  ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                  : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-100'
+              }`}
+            >
+              {settings.pigmentLiner.enabled ? 'ON' : 'OFF'}
+            </button>
+          </div>
+
+          {settings.pigmentLiner.enabled && (
+            <div className="mt-3 flex flex-col gap-3 border-t border-zinc-200/80 pt-3">
+              <div>
+                <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                  <span className="font-medium text-zinc-700">펜촉 굵기</span>
+                  <span className="font-mono text-zinc-500 tabular-nums">
+                    {settings.pigmentLiner.nibPreset}mm
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {([
+                    { id: '0.1', label: '0.1 세필' },
+                    { id: '0.3', label: '0.3 표준' },
+                    { id: '0.5', label: '0.5 굵게' },
+                  ] as Array<{ id: LinerNibPreset; label: string }>).map((nib) => {
+                    const active = settings.pigmentLiner.nibPreset === nib.id;
+                    return (
+                      <button
+                        key={nib.id}
+                        type="button"
+                        onClick={() =>
+                          onUpdate({
+                            pigmentLiner: {
+                              ...settings.pigmentLiner,
+                              nibPreset: nib.id,
+                            },
+                          })
+                        }
+                        className={`rounded-lg border py-1.5 text-[11px] font-medium transition-colors tabular-nums ${
+                          active
+                            ? 'border-[#1D4ED8] bg-white text-[#1D4ED8] shadow-xs'
+                            : 'border-zinc-200 bg-white/70 text-zinc-600 hover:bg-white'
+                        }`}
+                      >
+                        {nib.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <span className="mb-1.5 block text-[11px] font-medium text-zinc-700">
+                  음영 표현
+                </span>
+                <div className="grid grid-cols-2 gap-1 rounded-lg bg-zinc-200/70 p-0.5">
+                  {([
+                    { id: 'contour-only', label: '외곽선만' },
+                    { id: 'contour-with-hatching', label: '암부 해칭 포함' },
+                  ] as Array<{ id: LinerShadowMode; label: string }>).map((opt) => {
+                    const active = settings.pigmentLiner.shadowMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() =>
+                          onUpdate({
+                            pigmentLiner: {
+                              ...settings.pigmentLiner,
+                              shadowMode: opt.id,
+                            },
+                          })
+                        }
+                        className={`rounded-md py-1.5 text-[11px] font-medium transition-colors ${
+                          active
+                            ? 'bg-white text-zinc-900 shadow-xs'
+                            : 'text-zinc-600 hover:text-zinc-900'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {settings.pigmentLiner.shadowMode === 'contour-with-hatching' && (
+                <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-zinc-200 bg-white px-2.5 py-2 text-[11px] text-zinc-700">
+                  <input
+                    type="checkbox"
+                    checked={settings.pigmentLiner.replaceDarkWashWithHatch}
+                    onChange={(e) =>
+                      onUpdate({
+                        pigmentLiner: {
+                          ...settings.pigmentLiner,
+                          replaceDarkWashWithHatch: e.target.checked,
+                        },
+                      })
+                    }
+                    className="mt-0.5 h-3.5 w-3.5 accent-[#1D4ED8] shrink-0"
+                  />
+                  <span>어두운 곳은 짙은 물감 대신 펜 해칭으로 대체</span>
+                </label>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Core 3 Sliders Always Visible */}
@@ -397,7 +529,7 @@ export const SizeBrushPanel: React.FC<SizeBrushPanelProps> = ({
             onChange={(v) => onUpdate({ wetEdgeIntensity: v })}
           />
 
-          {activeStyle.inkLineStrength > 0 && (
+          {!settings.pigmentLiner.enabled && activeStyle.inkLineStrength > 0 && (
             <SliderRow
               label="잉크 / 밑그림 선 강도 (DoG)"
               valueLabel={`${settings.inkLineStrength}%`}

@@ -90,6 +90,16 @@ export type PaperWetnessGuide =
   | '마른 종이 (Wet-on-Dry)'
   | '반건조~마른 종이';
 
+export type LinerNibPreset = '0.1' | '0.3' | '0.5';
+export type LinerShadowMode = 'contour-only' | 'contour-with-hatching';
+
+export interface PigmentLinerConfig {
+  enabled: boolean;
+  nibPreset: LinerNibPreset;
+  shadowMode: LinerShadowMode;
+  replaceDarkWashWithHatch: boolean;
+}
+
 export interface WatercolorSettings {
   stylePresetId: WatercolorModeId;
   paperPresetId: string;
@@ -116,6 +126,8 @@ export interface WatercolorSettings {
   paperGrain: number; // 0 to 100
   inkLineStrength: number; // 0 to 100
   paletteRemapStrength: number; // 0 to 100 (default 58 balanced warmth + palette)
+  /** Pass 5 Waterproof Pigment Liner & Cross-Hatching */
+  pigmentLiner: PigmentLinerConfig;
   /** Debug Pass Inspector (1..4, 4 = final output) */
   debugPass: 1 | 2 | 3 | 4;
   /** Value map quantization steps */

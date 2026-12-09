@@ -586,6 +586,7 @@ export interface RawPipelineResult {
   watercolorBuffer: Uint8ClampedArray;
   valueBuffer: Uint8ClampedArray;
   sketchBuffer: Uint8ClampedArray;
+  linerSheetBuffer?: Uint8ClampedArray;
   stepMaskBuffers: Uint8ClampedArray[];
   isolatedMaskBuffers: Uint8ClampedArray[];
   dominantSwatches: MixingRecipe[];
@@ -598,6 +599,7 @@ export interface PipelineOutputs {
   watercolorData: ImageData;
   valueData: ImageData;
   sketchData: ImageData;
+  linerSheetData?: ImageData;
   stepMasks: ImageData[];
   isolatedMasks: ImageData[];
   dominantSwatches: MixingRecipe[];
@@ -613,7 +615,8 @@ export function runWatercolorPipelineRaw(
   gamutModel: PaletteGamutModel,
   precomputedAdjustedSource?: Uint8ClampedArray,
   precomputedWatercolorBuffer?: Uint8ClampedArray,
-  precomputedSketchBuffer?: Uint8ClampedArray
+  precomputedSketchBuffer?: Uint8ClampedArray,
+  precomputedLinerSheetBuffer?: Uint8ClampedArray
 ): RawPipelineResult {
   let width = rawWidth;
   let height = rawHeight;
@@ -655,6 +658,13 @@ export function runWatercolorPipelineRaw(
   const structLum = smoothLuminanceField(srcLum, width, height, sketchSmoothRadius);
 
   let wcOut: Uint8ClampedArray;
+  let linerSheetOut: Uint8ClampedArray | undefined = precomputedLinerSheetBuffer;
+
+  const linerActive = settings.pigmentLiner.enabled;
+  const replaceDarkWash =
+    linerActive &&
+    settings.pigmentLiner.shadowMode === 'contour-with-hatching' &&
+    settings.pigmentLiner.replaceDarkWashWithHatch;
 
   if (precomputedWatercolorBuffer) {
     wcOut = precomputedWatercolorBuffer;
@@ -672,9 +682,22 @@ export function runWatercolorPipelineRaw(
 
     for (let i = 0; i < totalPixels; i++) {
       const p = i * 4;
-      const r = abstracted[p] * (1 - detailBlend) + src[p] * detailBlend;
-      const g = abstracted[p + 1] * (1 - detailBlend) + src[p + 1] * detailBlend;
-      const b = abstracted[p + 2] * (1 - detailBlend) + src[p + 2] * detailBlend;
+      let r = abstracted[p] * (1 - detailBlend) + src[p] * detailBlend;
+      let g = abstracted[p + 1] * (1 - detailBlend) + src[p + 1] * detailBlend;
+      let b = abstracted[p + 2] * (1 - detailBlend) + src[p + 2] * detailBlend;
+
+      if (replaceDarkWash) {
+        const sLum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+        if (sLum < 0.28) {
+          const darkMask = 1 - smoothstep(0.14, 0.28, sLum);
+          const targetLum = 0.32 + 0.07 * Math.min(1, sLum / 0.28);
+          const safeLum = Math.max(0.055, sLum);
+          const scale = (targetLum / safeLum) * darkMask * 0.92 + (1 - darkMask * 0.92);
+          r = Math.min(240, Math.max(14, r) * scale);
+          g = Math.min(240, Math.max(14, g) * scale);
+          b = Math.min(240, Math.max(14, b) * scale);
+        }
+      }
 
       const [mr, mg, mb, gran] = mapRgbAndGranulationViaLut(
         gamutModel.lut,
@@ -685,9 +708,22 @@ export function runWatercolorPipelineRaw(
       );
       granulationMap[i] = gran * remapBlend;
 
-      const rr = r * (1 - remapBlend) + mr * remapBlend;
-      const gg = g * (1 - remapBlend) + mg * remapBlend;
-      const bb = b * (1 - remapBlend) + mb * remapBlend;
+      let rr = r * (1 - remapBlend) + mr * remapBlend;
+      let gg = g * (1 - remapBlend) + mg * remapBlend;
+      let bb = b * (1 - remapBlend) + mb * remapBlend;
+
+      if (replaceDarkWash) {
+        const outLum = (0.299 * rr + 0.587 * gg + 0.114 * bb) / 255;
+        if (outLum < 0.31) {
+          const floorMask = 1 - smoothstep(0.16, 0.31, outLum);
+          const targetOut = 0.31 + 0.07 * Math.min(1, outLum / 0.31);
+          const safeOut = Math.max(0.06, outLum);
+          const ratio = (targetOut / safeOut) * floorMask * 0.9 + (1 - floorMask * 0.9);
+          rr = Math.min(240, Math.max(15, rr) * ratio);
+          gg = Math.min(240, Math.max(15, gg) * ratio);
+          bb = Math.min(240, Math.max(15, bb) * ratio);
+        }
+      }
 
       painterly[p] = clamp255(rr * (1 - washLift) + 250 * washLift);
       painterly[p + 1] = clamp255(gg * (1 - washLift) + 249 * washLift);
@@ -724,7 +760,7 @@ export function runWatercolorPipelineRaw(
         let wg = clamp255(painterly[idx + 1] * (1 - edgeFactor * 0.42) * paperFactor);
         let wb = clamp255(painterly[idx + 2] * (1 - edgeFactor * 0.38) * paperFactor);
 
-        if (mode.inkLineStrength > 0.2) {
+        if (!linerActive && mode.inkLineStrength > 0.2) {
           const sGrad =
             Math.abs(structLum[y * width + xp] - structLum[y * width + xm]) +
             Math.abs(structLum[yp * width + x] - structLum[ym * width + x]);
@@ -740,6 +776,88 @@ export function runWatercolorPipelineRaw(
         wcOut[idx + 1] = wg;
         wcOut[idx + 2] = wb;
         wcOut[idx + 3] = 255;
+      }
+    }
+
+    // CPU Fallback Pass 5: Waterproof Pigment Liner & Cross-Hatching
+    if (linerActive) {
+      linerSheetOut = new Uint8ClampedArray(wcOut.length);
+      const srcNorm = new Float32Array(totalPixels);
+      for (let i = 0; i < totalPixels; i++) {
+        srcNorm[i] = srcLum[i] / 255;
+      }
+      const nib = settings.pigmentLiner.nibPreset;
+      const rLiner = nib === '0.1' ? 1 : nib === '0.3' ? 2 : 3;
+      const lg1 = separableBoxBlur2Pass(srcNorm, width, height, rLiner);
+      const lg2 = separableBoxBlur2Pass(srcNorm, width, height, Math.max(2, Math.round(rLiner * 1.7)));
+      const lShadow = separableBoxBlur2Pass(srcNorm, width, height, 3);
+      const linerThresh = mode.xdogThreshold + (nib === '0.1' ? 0.008 : nib === '0.5' ? -0.012 : 0);
+
+      const rawEdge = new Float32Array(totalPixels);
+      for (let i = 0; i < totalPixels; i++) {
+        const xdog = 1 + mode.xdogSharpness * (lg1[i] - 0.992 * lg2[i]);
+        let st = xdog < linerThresh ? Math.min(1, Math.max(0, -Math.tanh(6.2 * (xdog - linerThresh)))) : 0;
+        st *= 1 - mode.sketchHighlightSuppress * smoothstep(0.68, 0.92, lg2[i]);
+        rawEdge[i] = st;
+      }
+
+      const dilateR = nib === '0.1' ? 0 : nib === '0.3' ? 1 : 2;
+      const enableHatch = settings.pigmentLiner.shadowMode === 'contour-with-hatching';
+      const normScale = 1120 / Math.max(1, Math.max(width, height));
+      const hFreq = nib === '0.1' ? 0.185 : nib === '0.3' ? 0.155 : 0.125;
+      const hDuty = nib === '0.1' ? 0.77 : nib === '0.3' ? 0.67 : 0.56;
+
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const pIdx = y * width + x;
+          const idx = pIdx * 4;
+          let contour = rawEdge[pIdx];
+          if (dilateR > 0) {
+            for (let dy = -dilateR; dy <= dilateR; dy++) {
+              const yy = Math.max(0, Math.min(height - 1, y + dy));
+              for (let dx = -dilateR; dx <= dilateR; dx++) {
+                const dist = Math.hypot(dx, dy);
+                if (dist > dilateR + 0.45) continue;
+                const xx = Math.max(0, Math.min(width - 1, x + dx));
+                const w = Math.max(0, 1 - dist / (dilateR + 0.75));
+                contour = Math.max(contour, rawEdge[yy * width + xx] * w);
+              }
+            }
+          }
+          contour = smoothstep(0.14, 0.56, contour);
+
+          let hatch = 0;
+          if (enableHatch) {
+            const sLum = lShadow[pIdx];
+            const dMask1 = 1 - smoothstep(0.22, 0.29, sLum);
+            const dMask2 = 1 - smoothstep(0.1, 0.16, sLum);
+            if (dMask1 > 0.01) {
+              const bx = x * normScale;
+              const by = y * normScale;
+              const wobble = Math.sin(bx * 0.05 + by * 0.03) * 1.1;
+              const c1 = (bx + by + wobble) * hFreq;
+              const frac1 = c1 - Math.floor(c1);
+              const s1 = smoothstep(hDuty, Math.min(0.96, hDuty + 0.16), Math.abs(frac1 - 0.5) * 2);
+              hatch = s1 * dMask1 * 0.88;
+              if (dMask2 > 0.01) {
+                const c2 = (bx - by - wobble) * (hFreq * 1.06);
+                const frac2 = c2 - Math.floor(c2);
+                const s2 = smoothstep(hDuty, Math.min(0.96, hDuty + 0.16), Math.abs(frac2 - 0.5) * 2);
+                hatch = Math.max(hatch, s2 * dMask2 * 0.92);
+              }
+            }
+          }
+
+          const inkAlpha = Math.min(0.96, Math.max(contour * 0.94, hatch * 0.9));
+          wcOut[idx] = clamp255(wcOut[idx] * (1 - inkAlpha) + 22 * inkAlpha);
+          wcOut[idx + 1] = clamp255(wcOut[idx + 1] * (1 - inkAlpha) + 24 * inkAlpha);
+          wcOut[idx + 2] = clamp255(wcOut[idx + 2] * (1 - inkAlpha) + 26 * inkAlpha);
+
+          linerSheetOut[idx] = clamp255(255 * (1 - inkAlpha) + 22 * inkAlpha);
+          linerSheetOut[idx + 1] = clamp255(255 * (1 - inkAlpha) + 24 * inkAlpha);
+          linerSheetOut[idx + 2] = clamp255(255 * (1 - inkAlpha) + 26 * inkAlpha);
+          linerSheetOut[idx + 3] = 255;
+        }
       }
     }
   }
@@ -932,17 +1050,31 @@ export function runWatercolorPipelineRaw(
       '전체 화면을 다 어둡게 칠하기보다 꼭 필요한 어두운 악센트만 건조한 화면 위에 선명하게 얹어 마무리하세요.',
   };
 
+  const nibLabel = `${settings.pigmentLiner.nibPreset}mm`;
+  const linerStep1Tip = `방수 피그먼트 라이너(${nibLabel})로 주요 윤곽선을 먼저 그린 뒤, 잉크가 완전히 마른 후 밝은 밑색 채색을 시작하세요.`;
+  const linerStep4Tip =
+    settings.pigmentLiner.shadowMode === 'contour-with-hatching'
+      ? `짙은 어두운 물감을 덧칠하는 대신, 채색이 마른 뒤 피그먼트 라이너(${nibLabel})로 45° 방향 해칭을 넣어 그림자 깊이를 마무리하세요.`
+      : `방수 피그먼트 라인(${nibLabel})이 형태를 잡아주므로, 과한 어두운 덧칠을 줄이고 꼭 필요한 그림자 포인트만 건조 후 가볍게 얹으세요.`;
+
   const stageMeta = [
     {
       stepNumber: 1 as const,
-      titleKo: '1구간 · 하이라이트 및 밝은 밑색',
-      subtitleKo: '종이 여백 보존 영역과 하늘·밝은 면의 1차 워시 색상',
+      titleKo: linerActive ? '1단계 · 방수 펜 드로잉 & 밝은 밑색' : '1구간 · 하이라이트 및 밝은 밑색',
+      subtitleKo: linerActive
+        ? '방수 피그먼트 잉크 건조 후 종이 여백과 밝은 1차 워시 올리기'
+        : '종이 여백 보존 영역과 하늘·밝은 면의 1차 워시 색상',
       valueRange: '명도 72% 이상 (High Key)',
       dilutionGuide: '옅은 글레이징 (맑은 물 위주)',
-      paperConditionKo:
-        mode.id === 'landscape' ? '젖은 종이 (Wet-on-Wet 권장)' : '맑은 워시 · 여백 보존',
-      brushRecommendation: '넓은 평붓 / 둥근붓 10~14호',
-      tipsKo: step1TipByMode[mode.id] ?? step1TipByMode.standard,
+      paperConditionKo: linerActive
+        ? `방수 펜(${nibLabel}) 건조 후 워시`
+        : mode.id === 'landscape'
+        ? '젖은 종이 (Wet-on-Wet 권장)'
+        : '맑은 워시 · 여백 보존',
+      brushRecommendation: linerActive
+        ? `피그먼트 라이너 ${nibLabel} + 평붓 10호`
+        : '넓은 평붓 / 둥근붓 10~14호',
+      tipsKo: linerActive ? linerStep1Tip : step1TipByMode[mode.id] ?? step1TipByMode.standard,
     },
     {
       stepNumber: 2 as const,
@@ -967,13 +1099,26 @@ export function runWatercolorPipelineRaw(
     },
     {
       stepNumber: 4 as const,
-      titleKo: '4구간 · 최암부 및 악센트',
-      subtitleKo: '시선을 고정하는 가장 어두운 점·선·틈새 명암',
+      titleKo:
+        linerActive && settings.pigmentLiner.shadowMode === 'contour-with-hatching'
+          ? '4단계 · 45° 펜 해칭 마감'
+          : '4구간 · 최암부 및 악센트',
+      subtitleKo:
+        linerActive && settings.pigmentLiner.shadowMode === 'contour-with-hatching'
+          ? '짙은 물감 대신 방수 펜 해칭으로 어두운 그림자 깊이 마감'
+          : '시선을 고정하는 가장 어두운 점·선·틈새 명암',
       valueRange: '명도 25% 미만 (Deep Accent)',
-      dilutionGuide: '진한 원액 (물기 최소)',
-      paperConditionKo: '완전 건조 후 정밀 터치',
-      brushRecommendation: '세필 1~4호',
-      tipsKo: step4TipByMode[mode.id] ?? step4TipByMode.standard,
+      dilutionGuide:
+        linerActive && settings.pigmentLiner.shadowMode === 'contour-with-hatching'
+          ? '맑은 밑색 유지 + 펜 해칭'
+          : '진한 원액 (물기 최소)',
+      paperConditionKo:
+        linerActive && settings.pigmentLiner.shadowMode === 'contour-with-hatching'
+          ? '완전 건조 후 펜 해칭'
+          : '완전 건조 후 정밀 터치',
+      brushRecommendation:
+        linerActive ? `피그먼트 라이너 ${nibLabel}` : '세필 1~4호',
+      tipsKo: linerActive ? linerStep4Tip : step4TipByMode[mode.id] ?? step4TipByMode.standard,
     },
   ];
 
@@ -1006,6 +1151,7 @@ export function runWatercolorPipelineRaw(
     watercolorBuffer: wcOut,
     valueBuffer: valueOut,
     sketchBuffer: sketchOut,
+    linerSheetBuffer: linerSheetOut,
     stepMaskBuffers: stepBuffers,
     isolatedMaskBuffers: isolatedBuffers,
     dominantSwatches,
@@ -1023,6 +1169,7 @@ export function hydratePipelineOutputs(raw: RawPipelineResult): PipelineOutputs 
     watercolorData: toImageData(raw.watercolorBuffer),
     valueData: toImageData(raw.valueBuffer),
     sketchData: toImageData(raw.sketchBuffer),
+    linerSheetData: raw.linerSheetBuffer ? toImageData(raw.linerSheetBuffer) : undefined,
     stepMasks: raw.stepMaskBuffers.map(toImageData),
     isolatedMasks: raw.isolatedMaskBuffers.map(toImageData),
     dominantSwatches: raw.dominantSwatches,
