@@ -1,9 +1,0 @@
-{
-  "version": 1,
-  "maxRegressionRatio": 0.05,
-  "guardrails": {
-    "minMeanDeltaB": -1.8,
-    "maxDarkP5Lift": 0.045
-  },
-  "modes": {}
-}

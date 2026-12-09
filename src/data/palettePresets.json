@@ -1,0 +1,77 @@
+[
+  {
+    "id": "urban-trio",
+    "name": "Urban Sketch Trio (3색)",
+    "badgeKo": "어반 3색",
+    "description": "울트라마린 + 번트 시에나로 차분한 중성 회색과 암부까지 완성하는 정통 어반 트라이어드",
+    "pigmentIds": ["ultramarine", "burnt-sienna", "hansa-yellow-medium"]
+  },
+  {
+    "id": "primary-triad",
+    "name": "Primary Triad (3원색)",
+    "badgeKo": "기본 3원색",
+    "description": "맑은 CMY 삼원색 조합으로 선명한 2차색과 투명 글레이징 스펙트럼 구현",
+    "pigmentIds": ["lemon-yellow", "quinacridone-rose", "phthalo-blue"]
+  },
+  {
+    "id": "botanical-6",
+    "name": "Botanical 6-Color (식물 6색)",
+    "badgeKo": "보타니컬 6색",
+    "description": "투명한 꽃잎 색감과 깊이 있는 잎사귀 녹색을 아우르는 식물·정물 특화 세트",
+    "pigmentIds": [
+      "lemon-yellow",
+      "nickel-azo-yellow",
+      "quinacridone-rose",
+      "sap-green",
+      "phthalo-blue",
+      "burnt-sienna"
+    ]
+  },
+  {
+    "id": "portrait-5",
+    "name": "Portrait 5-Color (인물 5색)",
+    "badgeKo": "인물 5색",
+    "description": "따뜻한 피부 혈색과 맑은 그림자 톤을 절제된 5색으로 조색하는 포트레이트 구성",
+    "pigmentIds": [
+      "yellow-ochre",
+      "quinacridone-rose",
+      "burnt-sienna",
+      "ultramarine",
+      "neutral-tint"
+    ]
+  },
+  {
+    "id": "split-primary-6",
+    "name": "Split Primary 6-Color (스플릿 6색)",
+    "badgeKo": "스플릿 6색",
+    "description": "웜/쿨 3원색 6가지 조합으로 맑은 색채부터 차분한 중성톤까지 폭넓게 조색",
+    "pigmentIds": [
+      "lemon-yellow",
+      "cadmium-yellow",
+      "cadmium-red",
+      "quinacridone-rose",
+      "ultramarine",
+      "phthalo-blue"
+    ]
+  },
+  {
+    "id": "classic-12",
+    "name": "Classic 12-Color Studio (표준 12색)",
+    "badgeKo": "표준 12색",
+    "description": "풍경·어반·정물 전 분야를 커버하는 기본 화실 12색 팔레트",
+    "pigmentIds": [
+      "lemon-yellow",
+      "yellow-ochre",
+      "cadmium-red",
+      "quinacridone-rose",
+      "dioxazine-violet",
+      "ultramarine",
+      "cerulean-blue",
+      "sap-green",
+      "phthalo-green",
+      "burnt-sienna",
+      "burnt-umber",
+      "paynes-gray"
+    ]
+  }
+]

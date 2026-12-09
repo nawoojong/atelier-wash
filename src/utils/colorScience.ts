@@ -1,15 +1,19 @@
 import {
-  DilutionStage,
+  DilutionMetaphor,
   MixingIngredient,
   MixingRecipe,
   PaperWetnessGuide,
   Pigment,
 } from '../types/studio';
 
-const PAPER_WHITE_RGB: [number, number, number] = [250, 249, 247];
+export const DEFAULT_PAPER_WHITE_RGB: [number, number, number] = [249, 247, 241];
 
 export function clamp255(v: number): number {
   return v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
+}
+
+export function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
 export function rgbToHex(r: number, g: number, b: number): string {
@@ -21,9 +25,9 @@ export function hexToRgb(hex: string): [number, number, number] {
   const clean = hex.replace('#', '');
   if (clean.length === 3) {
     return [
-      parseInt(clean[0] + clean[0], 16),
-      parseInt(clean[1] + clean[1], 16),
-      parseInt(clean[2] + clean[2], 16),
+      parseInt(clean[0] + clean[0], 16) || 0,
+      parseInt(clean[1] + clean[1], 16) || 0,
+      parseInt(clean[2] + clean[2], 16) || 0,
     ];
   }
   return [
@@ -39,7 +43,7 @@ export function srgbToLinear(c: number): number {
 }
 
 export function linearToSrgb(v: number): number {
-  const clamped = v < 0 ? 0 : v > 1 ? 1 : v;
+  const clamped = clamp01(v);
   const s = clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
   return clamp255(s * 255);
 }
@@ -78,9 +82,9 @@ export function oklabToLinearRgb(
   const s = s_ * s_ * s_;
 
   return [
-    Math.max(0, Math.min(1, +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s)),
-    Math.max(0, Math.min(1, -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s)),
-    Math.max(0, Math.min(1, -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s)),
+    clamp01(+4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+    clamp01(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+    clamp01(-0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s),
   ];
 }
 
@@ -93,501 +97,512 @@ export function oklabToSrgb(L: number, a: number, b: number): [number, number, n
   return [linearToSrgb(lr), linearToSrgb(lg), linearToSrgb(lb)];
 }
 
-export function rgbToLab(r: number, g: number, b: number): [number, number, number] {
-  const lr = srgbToLinear(r);
-  const lg = srgbToLinear(g);
-  const lb = srgbToLinear(b);
-
-  let x = (lr * 0.4124564 + lg * 0.3575761 + lb * 0.1804375) / 0.95047;
-  let y = lr * 0.2126729 + lg * 0.7151522 + lb * 0.072175;
-  let z = (lr * 0.0193339 + lg * 0.119192 + lb * 0.9503041) / 1.08883;
-
-  const f = (t: number) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
-  x = f(x);
-  y = f(y);
-  z = f(z);
-
-  return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
-}
-
-export function deltaELab(lab1: [number, number, number], lab2: [number, number, number]): number {
-  const dl = lab1[0] - lab2[0];
-  const da = lab1[1] - lab2[1];
-  const db = lab1[2] - lab2[2];
-  return Math.sqrt(dl * dl + da * da + db * db);
-}
-
 /**
- * Perceptual distance tuned for warmth preservation (Section 1.3):
- * weights Hue Angle (deltaH*) 2x higher than Lightness (deltaL*) and Chroma (deltaC*)
- * so warm ochre/skin/terracotta regions stay warm instead of drifting into cool/green mixes.
+ * Scaled Oklab distance (~0..100, matching CIELAB JND feel: < 5 very close, > 12 clearly out of gamut)
  */
-function watercolorGamutScore(
-  targetLab: [number, number, number],
-  candLab: [number, number, number]
+export function deltaEOklab(
+  ok1: [number, number, number],
+  ok2: [number, number, number]
 ): number {
-  const dl = targetLab[0] - candLab[0];
-  const da = targetLab[1] - candLab[1];
-  const db = targetLab[2] - candLab[2];
-  const targetChroma = Math.sqrt(targetLab[1] * targetLab[1] + targetLab[2] * targetLab[2]);
-  const candChroma = Math.sqrt(candLab[1] * candLab[1] + candLab[2] * candLab[2]);
-  const dc = targetChroma - candChroma;
-
-  // Cylindrical CIELAB Hue difference squared: dH^2 = da^2 + db^2 - dC^2
-  const dhSq = Math.max(0, da * da + db * db - dc * dc);
-
-  let hueAnglePenalty = dhSq * 4.0; // 2x linear weight => 4x squared weight vs L/C
-  if (targetChroma > 14 && candChroma > 6) {
-    const cosTheta =
-      (targetLab[1] * candLab[1] + targetLab[2] * candLab[2]) / (targetChroma * candChroma);
-    hueAnglePenalty += (1 - cosTheta) * 650;
-  } else if (targetChroma > 18 && candChroma <= 6) {
-    hueAnglePenalty += 480;
-  }
-
-  return dl * dl + dc * dc + hueAnglePenalty;
+  const dl = ok1[0] - ok2[0];
+  const da = ok1[1] - ok2[1];
+  const db = ok1[2] - ok2[2];
+  return Math.sqrt(dl * dl + da * da + db * db) * 100;
 }
 
 /**
- * Warmth-Preserving Oklab Palette Harmonization:
- * Keeps original lightness (L) intact and prevents negative blue-cast drift (deltaB >= -0.014)
- * when harmonizing an sRGB color toward the active watercolor palette LUT.
+ * Map Oklab perceptual lightness L (0..1) to Munsell / classical drawing 1..9 Value Scale
+ * 9 = paper highlight, 1 = deepest dark accent
  */
-export function harmonizeOklabColor(
-  r: number,
-  g: number,
-  b: number,
-  lutRgb: [number, number, number],
-  strength: number
-): [number, number, number] {
-  const t = Math.max(0, Math.min(1, strength));
-  if (t <= 0.001) return [clamp255(r), clamp255(g), clamp255(b)];
-
-  const [origL, origA, origB] = srgbToOklab(r, g, b);
-  const [, lutA, lutB] = srgbToOklab(lutRgb[0], lutRgb[1], lutRgb[2]);
-
-  const chromaBlend = t * 0.58;
-  const harmA = origA + (lutA - origA) * chromaBlend;
-  let harmB = origB + (lutB - origB) * chromaBlend;
-
-  // Clamp cold blue drift in Oklab b* axis (preserve warmth within ~1.0 CIELAB b* unit)
-  const minAllowedB = origB >= -0.015 ? Math.max(-0.015, origB - 0.014) : origB - 0.02;
-  if (harmB < minAllowedB) {
-    harmB = minAllowedB;
-  }
-
-  return oklabToSrgb(origL, harmA, harmB);
+export function oklabLToMunsellValue(L: number): number {
+  const scaled = 1 + clamp01(L) * 8;
+  return Math.max(1, Math.min(9, Math.round(scaled * 10) / 10));
 }
 
-export function mixPigmentsSubtractive(
-  entries: Array<{ rgb: [number, number, number]; weight: number }>,
-  waterRatio: number
+/**
+ * Estimate Paper White Point (W_paper) via P98 bright low-chroma pixels
+ * so cream/warm paper backgrounds are recognized as empty paper rather than pale ochre paint.
+ */
+export function estimatePaperWhiteRgb(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
 ): [number, number, number] {
-  const paperLin = [
-    srgbToLinear(PAPER_WHITE_RGB[0]),
-    srgbToLinear(PAPER_WHITE_RGB[1]),
-    srgbToLinear(PAPER_WHITE_RGB[2]),
+  const totalPixels = width * height;
+  if (totalPixels === 0) return [...DEFAULT_PAPER_WHITE_RGB] as [number, number, number];
+
+  const stride = Math.max(1, Math.floor(totalPixels / 12000));
+  const brightLowChroma: Array<{ luma: number; r: number; g: number; b: number }> = [];
+
+  for (let i = 0; i < totalPixels; i += stride) {
+    const idx = i * 4;
+    if (rgba[idx + 3] < 200) continue;
+    const r = rgba[idx];
+    const g = rgba[idx + 1];
+    const b = rgba[idx + 2];
+    const minC = Math.min(r, g, b);
+    const maxC = Math.max(r, g, b);
+    const spread = maxC - minC;
+    const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if (luma >= 200 && spread <= 38) {
+      brightLowChroma.push({ luma, r, g, b });
+    }
+  }
+
+  if (brightLowChroma.length < 16) {
+    return [...DEFAULT_PAPER_WHITE_RGB] as [number, number, number];
+  }
+
+  brightLowChroma.sort((a, b) => a.luma - b.luma);
+  const p98Start = Math.max(0, Math.floor(brightLowChroma.length * 0.94));
+  const p98End = Math.min(brightLowChroma.length, Math.floor(brightLowChroma.length * 0.99) + 1);
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let count = 0;
+  for (let i = p98Start; i < p98End; i++) {
+    sumR += brightLowChroma[i].r;
+    sumG += brightLowChroma[i].g;
+    sumB += brightLowChroma[i].b;
+    count++;
+  }
+  if (count === 0) return [...DEFAULT_PAPER_WHITE_RGB] as [number, number, number];
+
+  return [
+    clamp255(Math.max(218, sumR / count)),
+    clamp255(Math.max(215, sumG / count)),
+    clamp255(Math.max(208, sumB / count)),
+  ];
+}
+
+/**
+ * Texture-Aware Area Eyedropper (7x7, 11x11, or 15x15 px):
+ * Uses Oklab luminance-sorted trimmed median + spatial Gaussian weighting
+ * to strip cold-press paper tooth highlights & granulation speckles.
+ */
+export function sampleAreaTextureAware(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  normX: number,
+  normY: number,
+  sampleWindowSize: 7 | 11 | 15 = 11
+): [number, number, number] {
+  if (width <= 0 || height <= 0) return [...DEFAULT_PAPER_WHITE_RGB] as [number, number, number];
+
+  const cx = Math.max(0, Math.min(width - 1, Math.round(normX * (width - 1))));
+  const cy = Math.max(0, Math.min(height - 1, Math.round(normY * (height - 1))));
+  const half = Math.floor(sampleWindowSize / 2);
+  const sigma = Math.max(1.5, half * 0.6);
+  const twoSigmaSq = 2 * sigma * sigma;
+
+  const samples: Array<{ luma: number; r: number; g: number; b: number; w: number }> = [];
+
+  for (let dy = -half; dy <= half; dy++) {
+    const y = Math.max(0, Math.min(height - 1, cy + dy));
+    for (let dx = -half; dx <= half; dx++) {
+      const x = Math.max(0, Math.min(width - 1, cx + dx));
+      const idx = (y * width + x) * 4;
+      const r = rgba[idx];
+      const g = rgba[idx + 1];
+      const b = rgba[idx + 2];
+      const distSq = dx * dx + dy * dy;
+      const w = Math.exp(-distSq / twoSigmaSq);
+      const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      samples.push({ luma, r, g, b, w });
+    }
+  }
+
+  samples.sort((a, b) => a.luma - b.luma);
+  const trim = Math.floor(samples.length * 0.18);
+  const start = trim;
+  const end = Math.max(start + 1, samples.length - trim);
+
+  let sumW = 0;
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  for (let i = start; i < end; i++) {
+    const s = samples[i];
+    sumR += s.r * s.w;
+    sumG += s.g * s.w;
+    sumB += s.b * s.w;
+    sumW += s.w;
+  }
+
+  if (sumW <= 0) {
+    const idx = (cy * width + cx) * 4;
+    return [rgba[idx], rgba[idx + 1], rgba[idx + 2]];
+  }
+
+  return [clamp255(sumR / sumW), clamp255(sumG / sumW), clamp255(sumB / sumW)];
+}
+
+/**
+ * Kubelka-Munk masstone pigment mixing + luminous watercolor water dilution over paperWhiteRgb.
+ * Fixes the extreme-K/S darkening artifact at high dilutions (80-98% water) so bright sky blues,
+ * pale clouds, and light washes remain truly luminous and transparent all the way to paper white.
+ */
+export function mixPigmentsSubtractive(
+  entries: Array<{ rgb: [number, number, number]; weight: number; tintStrength?: number }>,
+  waterRatio: number,
+  paperWhiteRgb: [number, number, number] = DEFAULT_PAPER_WHITE_RGB
+): [number, number, number] {
+  const paperLin: [number, number, number] = [
+    Math.max(0.05, srgbToLinear(paperWhiteRgb[0])),
+    Math.max(0.05, srgbToLinear(paperWhiteRgb[1])),
+    Math.max(0.05, srgbToLinear(paperWhiteRgb[2])),
   ];
 
-  const totalWeight = entries.reduce((acc, e) => acc + e.weight, 0);
-  if (totalWeight <= 0 || waterRatio >= 0.995) {
-    return [...PAPER_WHITE_RGB] as [number, number, number];
+  const totalWeight = entries.reduce((acc, e) => acc + Math.max(0, e.weight), 0);
+  const wRatio = clamp01(waterRatio);
+  if (totalWeight <= 0 || wRatio >= 0.996) {
+    return [...paperWhiteRgb] as [number, number, number];
   }
 
+  let effSum = 0;
+  const effective = entries.map((e) => {
+    const eff = Math.max(0, e.weight) * (e.tintStrength ?? 1.0);
+    effSum += eff;
+    return { rgb: e.rgb, eff };
+  });
+
+  if (effSum <= 0) return [...paperWhiteRgb] as [number, number, number];
+
+  let ksR = 0;
+  let ksG = 0;
+  let ksB = 0;
   let mulR = 1;
   let mulG = 1;
   let mulB = 1;
-  let addR = 0;
-  let addG = 0;
-  let addB = 0;
 
-  for (const entry of entries) {
-    const w = entry.weight / totalWeight;
+  for (const entry of effective) {
+    const w = entry.eff / effSum;
     if (w <= 0) continue;
-    const lr = Math.max(0.004, srgbToLinear(entry.rgb[0]));
-    const lg = Math.max(0.004, srgbToLinear(entry.rgb[1]));
-    const lb = Math.max(0.004, srgbToLinear(entry.rgb[2]));
 
-    mulR *= Math.pow(lr, w);
-    mulG *= Math.pow(lg, w);
-    mulB *= Math.pow(lb, w);
-    addR += lr * w;
-    addG += lg * w;
-    addB += lb * w;
+    const rr = Math.max(0.012, Math.min(0.995, srgbToLinear(entry.rgb[0]) / paperLin[0]));
+    const rg = Math.max(0.012, Math.min(0.995, srgbToLinear(entry.rgb[1]) / paperLin[1]));
+    const rb = Math.max(0.012, Math.min(0.995, srgbToLinear(entry.rgb[2]) / paperLin[2]));
+
+    ksR += w * ((1 - rr) * (1 - rr)) / (2 * rr);
+    ksG += w * ((1 - rg) * (1 - rg)) / (2 * rg);
+    ksB += w * ((1 - rb) * (1 - rb)) / (2 * rb);
+
+    mulR *= Math.pow(rr, w);
+    mulG *= Math.pow(rg, w);
+    mulB *= Math.pow(rb, w);
   }
 
-  const paintR = mulR * 0.72 + addR * 0.28;
-  const paintG = mulG * 0.72 + addG * 0.28;
-  const paintB = mulB * 0.72 + addB * 0.28;
+  const kmReflectance = (ks: number) => clamp01(1 + ks - Math.sqrt(ks * ks + 2 * ks));
 
-  const pigmentStrength = 1 - Math.max(0, Math.min(1, waterRatio));
-  const outR = paperLin[0] * (1 - pigmentStrength) + paintR * pigmentStrength;
-  const outG = paperLin[1] * (1 - pigmentStrength) + paintG * pigmentStrength;
-  const outB = paperLin[2] * (1 - pigmentStrength) + paintB * pigmentStrength;
+  // 1. Saturated masstone reflectance of the mixed pigments (Kubelka-Munk + Beer-Lambert geometric glaze)
+  const masstoneRelR = kmReflectance(ksR) * 0.68 + mulR * 0.32;
+  const masstoneRelG = kmReflectance(ksG) * 0.68 + mulG * 0.32;
+  const masstoneRelB = kmReflectance(ksB) * 0.68 + mulB * 0.32;
 
-  return [linearToSrgb(outR), linearToSrgb(outG), linearToSrgb(outB)];
-}
+  // 2. Transparent watercolor dilution over white paper:
+  // Combines optical glaze coverage (paper reflectance showing through thin pigment film)
+  // with gentle non-linear tint compression so 80-98% water yields luminous sky washes, not muddy darks.
+  const pigmentDensity = 1 - wRatio;
+  const glazeOpacity = Math.pow(pigmentDensity, 1.18);
+  const softKmScale = Math.pow(pigmentDensity, 1.55);
 
-export interface GamutCandidate {
-  rgb: [number, number, number];
-  lab: [number, number, number];
-  ingredients: Array<{ pigmentIndex: number; weight: number }>;
-  waterRatio: number;
-  granulationScore: number; // 0..1
-}
+  const kmThinR = kmReflectance(ksR * softKmScale);
+  const kmThinG = kmReflectance(ksG * softKmScale);
+  const kmThinB = kmReflectance(ksB * softKmScale);
 
-export interface PaletteGamutModel {
-  pigments: Pigment[];
-  candidates: GamutCandidate[];
-  lut: Uint8Array; // 16x16x16x3 sRGB remapping LUT
-  granulationLut: Uint8Array; // 16x16x16 granulation intensity (0..255)
-}
+  const glazeR = 1 - glazeOpacity + glazeOpacity * masstoneRelR;
+  const glazeG = 1 - glazeOpacity + glazeOpacity * masstoneRelG;
+  const glazeB = 1 - glazeOpacity + glazeOpacity * masstoneRelB;
 
-const LUT_SIZE = 16;
+  // Low water -> rich Kubelka-Munk dark masstone; high water -> luminous transparent sky glaze
+  const glazeWeight = 0.14 + 0.80 * Math.pow(wRatio, 1.15);
+  const relR = glazeR * glazeWeight + kmThinR * (1 - glazeWeight);
+  const relG = glazeG * glazeWeight + kmThinG * (1 - glazeWeight);
+  const relB = glazeB * glazeWeight + kmThinB * (1 - glazeWeight);
 
-export function buildPaletteGamutModel(activePigments: Pigment[]): PaletteGamutModel {
-  const pigments: Pigment[] =
-    activePigments.length > 0
-      ? activePigments
-      : [
-          {
-            id: 'fallback-gray',
-            code: 'PBk9',
-            nameKo: '먹 / 뉴트럴 그레이',
-            nameEn: 'Neutral Gray',
-            hex: '#343D4B',
-            rgb: [52, 61, 75],
-            opacity: 'semi-transparent',
-            granulating: false,
-            temperature: 'cool',
-          },
-        ];
-
-  const candidates: GamutCandidate[] = [];
-  const waterLevels = [0.0, 0.18, 0.38, 0.58, 0.78, 0.92];
-
-  const computeGranulation = (ings: Array<{ pigmentIndex: number; weight: number }>) => {
-    let totalW = 0;
-    let granW = 0;
-    for (const ing of ings) {
-      totalW += ing.weight;
-      if (pigments[ing.pigmentIndex]?.granulating) {
-        granW += ing.weight;
-      }
-    }
-    return totalW > 0 ? granW / totalW : 0;
-  };
-
-  // Pure paper white
-  candidates.push({
-    rgb: [...PAPER_WHITE_RGB] as [number, number, number],
-    lab: rgbToLab(...PAPER_WHITE_RGB),
-    ingredients: [],
-    waterRatio: 1.0,
-    granulationScore: 0,
-  });
-
-  // 1-pigment washes
-  for (let i = 0; i < pigments.length; i++) {
-    for (const w of waterLevels) {
-      const rgb = mixPigmentsSubtractive([{ rgb: pigments[i].rgb, weight: 1 }], w);
-      const ings = [{ pigmentIndex: i, weight: 1 }];
-      candidates.push({
-        rgb,
-        lab: rgbToLab(...rgb),
-        ingredients: ings,
-        waterRatio: w,
-        granulationScore: computeGranulation(ings) * (1 - w * 0.4),
-      });
-    }
-  }
-
-  // 2-pigment mixtures
-  const pairRatios = [
-    [0.75, 0.25],
-    [0.5, 0.5],
-    [0.25, 0.75],
+  return [
+    linearToSrgb(paperLin[0] * relR),
+    linearToSrgb(paperLin[1] * relG),
+    linearToSrgb(paperLin[2] * relB),
   ];
-  const pairWaters = [0.0, 0.22, 0.45, 0.7];
-
-  for (let i = 0; i < pigments.length; i++) {
-    for (let j = i + 1; j < pigments.length; j++) {
-      for (const [r1, r2] of pairRatios) {
-        for (const w of pairWaters) {
-          const rgb = mixPigmentsSubtractive(
-            [
-              { rgb: pigments[i].rgb, weight: r1 },
-              { rgb: pigments[j].rgb, weight: r2 },
-            ],
-            w
-          );
-          const ings = [
-            { pigmentIndex: i, weight: r1 },
-            { pigmentIndex: j, weight: r2 },
-          ];
-          candidates.push({
-            rgb,
-            lab: rgbToLab(...rgb),
-            ingredients: ings,
-            waterRatio: w,
-            granulationScore: computeGranulation(ings) * (1 - w * 0.4),
-          });
-        }
-      }
-    }
-  }
-
-  // Selected 3-pigment tertiary / earthy neutrals
-  if (pigments.length >= 3 && pigments.length <= 16) {
-    const step = pigments.length > 10 ? 2 : 1;
-    for (let i = 0; i < pigments.length; i += step) {
-      for (let j = i + 1; j < pigments.length; j += step) {
-        for (let k = j + 1; k < pigments.length; k += step) {
-          for (const w of [0.08, 0.42]) {
-            const rgb = mixPigmentsSubtractive(
-              [
-                { rgb: pigments[i].rgb, weight: 0.4 },
-                { rgb: pigments[j].rgb, weight: 0.35 },
-                { rgb: pigments[k].rgb, weight: 0.25 },
-              ],
-              w
-            );
-            const ings = [
-              { pigmentIndex: i, weight: 0.4 },
-              { pigmentIndex: j, weight: 0.35 },
-              { pigmentIndex: k, weight: 0.25 },
-            ];
-            candidates.push({
-              rgb,
-              lab: rgbToLab(...rgb),
-              ingredients: ings,
-              waterRatio: w,
-              granulationScore: computeGranulation(ings) * (1 - w * 0.4),
-            });
-          }
-        }
-      }
-    }
-  }
-
-  // Build 16x16x16 perceptual gamut LUT + granulation LUT
-  const lut = new Uint8Array(LUT_SIZE * LUT_SIZE * LUT_SIZE * 3);
-  const granulationLut = new Uint8Array(LUT_SIZE * LUT_SIZE * LUT_SIZE);
-
-  for (let ri = 0; ri < LUT_SIZE; ri++) {
-    const r = Math.round((ri / (LUT_SIZE - 1)) * 255);
-    for (let gi = 0; gi < LUT_SIZE; gi++) {
-      const g = Math.round((gi / (LUT_SIZE - 1)) * 255);
-      for (let bi = 0; bi < LUT_SIZE; bi++) {
-        const b = Math.round((bi / (LUT_SIZE - 1)) * 255);
-        const targetLab = rgbToLab(r, g, b);
-
-        let bestIdx = 0;
-        let bestScore = Infinity;
-        for (let c = 0; c < candidates.length; c++) {
-          const score = watercolorGamutScore(targetLab, candidates[c].lab);
-          if (score < bestScore) {
-            bestScore = score;
-            bestIdx = c;
-          }
-        }
-
-        const matched = candidates[bestIdx];
-        const cellIdx = (ri * LUT_SIZE + gi) * LUT_SIZE + bi;
-        const offset = cellIdx * 3;
-        lut[offset] = matched.rgb[0];
-        lut[offset + 1] = matched.rgb[1];
-        lut[offset + 2] = matched.rgb[2];
-        granulationLut[cellIdx] = clamp255(matched.granulationScore * 255);
-      }
-    }
-  }
-
-  return { pigments, candidates, lut, granulationLut };
 }
 
-export function mapRgbAndGranulationViaLut(
-  lut: Uint8Array,
-  granulationLut: Uint8Array,
-  r: number,
-  g: number,
-  b: number
-): [number, number, number, number] {
-  const scale = (LUT_SIZE - 1) / 255;
-  const fr = r * scale;
-  const fg = g * scale;
-  const fb = b * scale;
+/**
+ * Enforce Anti-Muddy Rule:
+ * - Strictly 1, 2, or 3 pigments maximum
+ * - Quantize ratios to painter-usable 5% steps summing exactly to 100%
+ */
+export function quantizePigmentRatiosTo5Percent(
+  items: Array<{ pigment: Pigment; weight: number }>
+): MixingIngredient[] {
+  const nonZero = items
+    .filter((it) => it.weight > 0)
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, 3);
 
-  const r0 = Math.min(LUT_SIZE - 2, Math.floor(fr));
-  const g0 = Math.min(LUT_SIZE - 2, Math.floor(fg));
-  const b0 = Math.min(LUT_SIZE - 2, Math.floor(fb));
+  const sumW = nonZero.reduce((acc, it) => acc + it.weight, 0);
+  if (sumW <= 0) return [];
 
-  const dr = fr - r0;
-  const dg = fg - g0;
-  const db = fb - b0;
+  if (nonZero.length === 1) {
+    return [{ pigment: nonZero[0].pigment, ratioPercent: 100 }];
+  }
 
-  const cell = (ri: number, gi: number, bi: number) => (ri * LUT_SIZE + gi) * LUT_SIZE + bi;
+  const rawSteps = nonZero.map((it) => Math.max(1, Math.round(((it.weight / sumW) * 100) / 5)));
+  let totalSteps = rawSteps.reduce((a, b) => a + b, 0);
 
-  const c000 = cell(r0, g0, b0) * 3;
-  const c100 = cell(r0 + 1, g0, b0) * 3;
-  const c010 = cell(r0, g0 + 1, b0) * 3;
-  const c110 = cell(r0 + 1, g0 + 1, b0) * 3;
-  const c001 = cell(r0, g0, b0 + 1) * 3;
-  const c101 = cell(r0 + 1, g0, b0 + 1) * 3;
-  const c011 = cell(r0, g0 + 1, b0 + 1) * 3;
-  const c111 = cell(r0 + 1, g0 + 1, b0 + 1) * 3;
+  while (totalSteps > 20) {
+    let maxIdx = 0;
+    for (let i = 1; i < rawSteps.length; i++) {
+      if (rawSteps[i] > rawSteps[maxIdx]) maxIdx = i;
+    }
+    if (rawSteps[maxIdx] > 1) {
+      rawSteps[maxIdx]--;
+      totalSteps--;
+    } else {
+      break;
+    }
+  }
+  while (totalSteps < 20) {
+    rawSteps[0]++;
+    totalSteps++;
+  }
 
-  const interp = (ch: number) => {
-    const c00 = lut[c000 + ch] * (1 - dr) + lut[c100 + ch] * dr;
-    const c10 = lut[c010 + ch] * (1 - dr) + lut[c110 + ch] * dr;
-    const c01 = lut[c001 + ch] * (1 - dr) + lut[c101 + ch] * dr;
-    const c11 = lut[c011 + ch] * (1 - dr) + lut[c111 + ch] * dr;
-    const c0 = c00 * (1 - dg) + c10 * dg;
-    const c1 = c01 * (1 - dg) + c11 * dg;
-    return clamp255(c0 * (1 - db) + c1 * db);
-  };
-
-  const granCell = cell(Math.round(fr), Math.round(fg), Math.round(fb));
-  const gran = granulationLut[granCell] / 255;
-
-  return [interp(0), interp(1), interp(2), gran];
+  return nonZero
+    .map((it, idx) => ({
+      pigment: it.pigment,
+      ratioPercent: rawSteps[idx] * 5,
+    }))
+    .sort((a, b) => b.ratioPercent - a.ratioPercent);
 }
 
-function classifyDilutionAndWetness(
+/**
+ * Classify water dilution into traditional Tea (80%+) / Milk (40–79%) / Cream (10–39%) metaphors
+ */
+export function classifyDilutionAndWetness(
   waterRatio: number,
   ingredients: MixingIngredient[]
-): { dilutionStage: DilutionStage; paperWetness: PaperWetnessGuide; noteKo: string } {
-  if (ingredients.length === 0 || waterRatio >= 0.88) {
+): {
+  waterPercent: number;
+  dilutionMetaphor: DilutionMetaphor;
+  dilutionLabelKo: string;
+  paperWetness: PaperWetnessGuide;
+  noteKo: string;
+} {
+  const rawPct = clamp01(waterRatio) * 100;
+  // Keep 1% precision for ultra-pale washes (91..98%) so sky highlights feel accurate
+  const waterPercent = rawPct >= 90 ? Math.min(98, Math.round(rawPct)) : Math.round(rawPct / 5) * 5;
+
+  if (ingredients.length === 0 || rawPct >= 98.5) {
     return {
-      dilutionStage: '종이 여백 (물감 없음)',
+      waterPercent: 100,
+      dilutionMetaphor: 'paper',
+      dilutionLabelKo: '종이 여백 (칠하지 않음)',
       paperWetness: '마른 종이 (Wet-on-Dry)',
-      noteKo: '하이라이트 영역입니다. 물감을 칠하지 않고 종이 흰 여백을 남기거나 맑은 물로 경계만 풀어주세요.',
+      noteKo: '종이 고유의 백색(또는 미색)을 그대로 남기는 하이라이트 여백 영역입니다.',
     };
   }
 
-  const hasOpaque = ingredients.some((ing) => ing.pigment.opacity === 'semi-opaque');
   const hasGranulating = ingredients.some((ing) => ing.pigment.granulating);
+  const hasOpaque = ingredients.some((ing) => ing.pigment.opacity === 'semi-opaque');
 
-  if (waterRatio >= 0.55) {
+  if (waterPercent >= 80) {
     return {
-      dilutionStage: '옅은 글레이징 (맑은 물 위주)',
+      waterPercent,
+      dilutionMetaphor: 'tea',
+      dilutionLabelKo: `묽은 티(Tea) 상태 · 물 ${waterPercent}%`,
       paperWetness: '젖은 종이 (Wet-on-Wet)',
       noteKo: hasGranulating
-        ? '물을 넉넉히 머금은 붓으로 넓은 면을 촉촉하게 바르면 과립화 입자감이 자연스럽게 가라앉습니다.'
-        : '종이가 비치는 맑은 워시 농도로 첫 빛과 밑색을 부드럽게 깔아주세요.',
+        ? '물기가 풍부한 아주 맑은 워시 농도입니다. 하늘이나 밝은 바탕에 부드럽게 펴 바르세요.'
+        : '홍차(Tea)처럼 맑고 투명한 농도로 종이 빛을 투과시키며 첫 빛과 하늘 톤을 넓게 깔아주세요.',
     };
   }
 
-  if (waterRatio >= 0.25) {
+  if (waterPercent >= 40) {
     return {
-      dilutionStage: '중간 톤 (표준 수채 농도)',
+      waterPercent,
+      dilutionMetaphor: 'milk',
+      dilutionLabelKo: `중간 밀크(Milk) 상태 · 물 ${waterPercent}%`,
       paperWetness: hasOpaque ? '마른 종이 (Wet-on-Dry)' : '반건조~마른 종이',
-      noteKo: '우유~크림 사이의 중간 농도로 조색해 물체의 고유색과 색면 경계를 또렷이 잡아주세요.',
+      noteKo: '우유(Milk) 정도의 표준 농도입니다. 초벌이 마른 뒤 물체의 고유색과 큼직한 중간톤 형태를 잡기에 좋습니다.',
     };
   }
 
+  const clampedCreamWater = Math.max(10, waterPercent);
   return {
-    dilutionStage: '진한 원액 (물기 최소)',
+    waterPercent: clampedCreamWater,
+    dilutionMetaphor: 'cream',
+    dilutionLabelKo: `진한 크림/버터(Cream) 상태 · 물 ${clampedCreamWater}%`,
     paperWetness: '마른 종이 (Wet-on-Dry)',
-    noteKo: '붓에 물기를 최소화한 진한 농도로 어두운 그림자 깊이감과 마지막 악센트를 찍어주세요.',
+    noteKo: '붓에 물기를 뺀 진한 크림(Cream/Butter) 농도입니다. 가장 어두운 그림자 코어와 날카로운 악센트에 사용하세요.',
   };
 }
 
-export function solveMixingRecipe(
-  targetRgb: [number, number, number],
-  model: PaletteGamutModel
-): MixingRecipe {
-  const targetLab = rgbToLab(...targetRgb);
-  let best = model.candidates[0];
-  let bestScore = Infinity;
+/**
+ * Extract 5..7 representative non-paper swatches via Oklab K-Means clustering
+ */
+export function extractDominantColors(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  paperWhiteRgb: [number, number, number],
+  swatchCount = 6
+): Array<{ rgb: [number, number, number]; coveragePercent: number }> {
+  const totalPixels = width * height;
+  if (totalPixels === 0) return [];
 
-  for (let i = 0; i < model.candidates.length; i++) {
-    const cand = model.candidates[i];
-    const score = watercolorGamutScore(targetLab, cand.lab);
-    const complexityPenalty = cand.ingredients.length * 14;
-    if (score + complexityPenalty < bestScore) {
-      bestScore = score + complexityPenalty;
-      best = cand;
+  const paperOk = srgbToOklab(...paperWhiteRgb);
+  const stride = Math.max(1, Math.floor(totalPixels / 4500));
+  const samples: Array<{ r: number; g: number; b: number; ok: [number, number, number] }> = [];
+
+  for (let i = 0; i < totalPixels; i += stride) {
+    const idx = i * 4;
+    if (rgba[idx + 3] < 200) continue;
+    const r = rgba[idx];
+    const g = rgba[idx + 1];
+    const b = rgba[idx + 2];
+    const ok = srgbToOklab(r, g, b);
+    if (deltaEOklab(ok, paperOk) < 5.5 && ok[0] > paperOk[0] - 0.06) {
+      continue;
     }
+    samples.push({ r, g, b, ok });
   }
 
-  let bestIngredients = best.ingredients.map((ing) => ({ ...ing }));
-  let bestWater = best.waterRatio;
-  let bestRgb = best.rgb;
-  let bestDeltaE = deltaELab(targetLab, best.lab);
+  if (samples.length === 0) {
+    return [{ rgb: paperWhiteRgb, coveragePercent: 100 }];
+  }
 
-  if (bestIngredients.length === 1) {
-    const pIdx = bestIngredients[0].pigmentIndex;
-    for (let w = 0; w <= 0.96; w += 0.04) {
-      const rgb = mixPigmentsSubtractive([{ rgb: model.pigments[pIdx].rgb, weight: 1 }], w);
-      const de = deltaELab(targetLab, rgbToLab(...rgb));
-      if (de < bestDeltaE) {
-        bestDeltaE = de;
-        bestWater = w;
-        bestRgb = rgb;
+  const k = Math.max(2, Math.min(swatchCount, samples.length));
+  const centroids: Array<[number, number, number]> = [samples[0].ok];
+  while (centroids.length < k) {
+    let bestIdx = 0;
+    let bestMinDist = -1;
+    for (let i = 0; i < samples.length; i++) {
+      const ok = samples[i].ok;
+      let minD = Infinity;
+      for (const c of centroids) {
+        const d =
+          (ok[0] - c[0]) * (ok[0] - c[0]) +
+          (ok[1] - c[1]) * (ok[1] - c[1]) +
+          (ok[2] - c[2]) * (ok[2] - c[2]);
+        if (d < minD) minD = d;
+      }
+      if (minD > bestMinDist) {
+        bestMinDist = minD;
+        bestIdx = i;
       }
     }
-  } else if (bestIngredients.length === 2) {
-    const pA = bestIngredients[0].pigmentIndex;
-    const pB = bestIngredients[1].pigmentIndex;
-    for (let ratio = 0.1; ratio <= 0.9; ratio += 0.1) {
-      for (let w = 0; w <= 0.92; w += 0.06) {
-        const rgb = mixPigmentsSubtractive(
-          [
-            { rgb: model.pigments[pA].rgb, weight: ratio },
-            { rgb: model.pigments[pB].rgb, weight: 1 - ratio },
-          ],
-          w
-        );
-        const de = deltaELab(targetLab, rgbToLab(...rgb));
-        if (de < bestDeltaE) {
-          bestDeltaE = de;
-          bestWater = w;
-          bestRgb = rgb;
-          bestIngredients = [
-            { pigmentIndex: pA, weight: ratio },
-            { pigmentIndex: pB, weight: 1 - ratio },
-          ];
+    centroids.push([...samples[bestIdx].ok] as [number, number, number]);
+  }
+
+  const assignments = new Int32Array(samples.length);
+  for (let iter = 0; iter < 8; iter++) {
+    const sumL = new Float64Array(k);
+    const sumA = new Float64Array(k);
+    const sumB = new Float64Array(k);
+    const counts = new Int32Array(k);
+
+    for (let i = 0; i < samples.length; i++) {
+      const ok = samples[i].ok;
+      let bestC = 0;
+      let bestDist = Infinity;
+      for (let c = 0; c < k; c++) {
+        const cent = centroids[c];
+        const d =
+          (ok[0] - cent[0]) * (ok[0] - cent[0]) +
+          (ok[1] - cent[1]) * (ok[1] - cent[1]) +
+          (ok[2] - cent[2]) * (ok[2] - cent[2]);
+        if (d < bestDist) {
+          bestDist = d;
+          bestC = c;
         }
       }
+      assignments[i] = bestC;
+      sumL[bestC] += ok[0];
+      sumA[bestC] += ok[1];
+      sumB[bestC] += ok[2];
+      counts[bestC]++;
+    }
+
+    for (let c = 0; c < k; c++) {
+      if (counts[c] > 0) {
+        centroids[c] = [
+          sumL[c] / counts[c],
+          sumA[c] / counts[c],
+          sumB[c] / counts[c],
+        ];
+      }
     }
   }
 
-  const totalW = bestIngredients.reduce((acc, ing) => acc + ing.weight, 0);
-  const ingredients: MixingIngredient[] =
-    totalW > 0
-      ? bestIngredients
-          .map((ing) => ({
-            pigment: model.pigments[ing.pigmentIndex],
-            ratioPercent: Math.round((ing.weight / totalW) * 100),
-          }))
-          .filter((item) => item.ratioPercent >= 5)
-          .sort((a, b) => b.ratioPercent - a.ratioPercent)
-      : [];
-
-  if (ingredients.length > 0) {
-    const sum = ingredients.reduce((a, b) => a + b.ratioPercent, 0);
-    if (sum !== 100 && sum > 0) {
-      ingredients[0].ratioPercent += 100 - sum;
-    }
+  const clusterCounts = new Int32Array(k);
+  const sumR = new Float64Array(k);
+  const sumG = new Float64Array(k);
+  const sumB = new Float64Array(k);
+  for (let i = 0; i < samples.length; i++) {
+    const c = assignments[i];
+    clusterCounts[c]++;
+    sumR[c] += samples[i].r;
+    sumG[c] += samples[i].g;
+    sumB[c] += samples[i].b;
   }
 
-  const roundedDeltaE = Math.round(bestDeltaE * 10) / 10;
-  const isOutOfGamut = roundedDeltaE >= 13.5 && ingredients.length > 0;
-  const { dilutionStage, paperWetness, noteKo } = classifyDilutionAndWetness(
-    bestWater,
-    ingredients
-  );
+  const results: Array<{ rgb: [number, number, number]; coveragePercent: number; count: number }> =
+    [];
+  for (let c = 0; c < k; c++) {
+    if (clusterCounts[c] === 0) continue;
+    results.push({
+      rgb: [
+        clamp255(sumR[c] / clusterCounts[c]),
+        clamp255(sumG[c] / clusterCounts[c]),
+        clamp255(sumB[c] / clusterCounts[c]),
+      ],
+      coveragePercent: Math.max(1, Math.round((clusterCounts[c] / samples.length) * 100)),
+      count: clusterCounts[c],
+    });
+  }
+
+  return results
+    .sort((a, b) => b.count - a.count)
+    .map(({ rgb, coveragePercent }) => ({ rgb, coveragePercent }));
+}
+
+export function buildMixingRecipeFromMatch(
+  targetRgb: [number, number, number],
+  achievedRgb: [number, number, number],
+  rawIngredients: Array<{ pigment: Pigment; weight: number }>,
+  waterRatio: number,
+  outOfGamutThreshold = 9.5
+): MixingRecipe {
+  const targetOk = srgbToOklab(...targetRgb);
+  const achievedOk = srgbToOklab(...achievedRgb);
+  const de = deltaEOklab(targetOk, achievedOk);
+  const roundedDeltaE = Math.round(de * 10) / 10;
+
+  const ingredients = quantizePigmentRatiosTo5Percent(rawIngredients);
+  const isPaperOnly = ingredients.length === 0 || waterRatio >= 0.985;
+
+  const { waterPercent, dilutionMetaphor, dilutionLabelKo, paperWetness, noteKo } =
+    classifyDilutionAndWetness(isPaperOnly ? 1.0 : waterRatio, isPaperOnly ? [] : ingredients);
+
+  const matchPercent = Math.max(5, Math.min(100, Math.round(100 - de * 2.5)));
+  const isOutOfGamut = !isPaperOnly && roundedDeltaE >= outOfGamutThreshold;
 
   return {
     targetHex: rgbToHex(...targetRgb),
     targetRgb,
-    achievedHex: rgbToHex(...bestRgb),
+    achievedHex: rgbToHex(...achievedRgb),
+    achievedRgb,
+    matchPercent,
     deltaE: roundedDeltaE,
     isOutOfGamut,
-    ingredients,
-    dilutionStage,
+    ingredients: isPaperOnly ? [] : ingredients,
+    waterPercent,
+    dilutionMetaphor,
+    dilutionLabelKo,
     paperWetness,
+    munsellValue: oklabLToMunsellValue(targetOk[0]),
+    oklabL: targetOk[0],
     noteKo,
   };
 }

@@ -1,6 +1,6 @@
 {
   "name": "Atelier Wash — 수채화 페인팅 레퍼런스 스튜디오",
-  "description": "사진을 수채화 스타일로 변환하고 보유 물감 팔레트에 맞춰 전체 색채 재매핑, 화지 크기별 붓터치 조절, 명암 밸류 맵, 밑그림 추출, 조색 가이드, 채색 순서를 제공하는 순수 프론트엔드 화실 웹 앱",
+  "description": "AI 수채화 및 레퍼런스 작품을 역설계하여 제한 팔레트 시뮬레이션, 실시간 감산 조색 스포이드 레시피, Oklab 기반 3·5단계 계조 해부 및 4단계 워시 가이드 시트를 제공하는 화가용 웹 스튜디오",
   "requestFramePermissions": ["camera"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

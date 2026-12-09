@@ -1,99 +1,114 @@
-import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Camera,
   ChevronDown,
   Download,
-  FlaskConical,
   Layers,
   Palette,
-  SlidersHorizontal,
+  Pipette,
 } from 'lucide-react';
 import { CanvasViewport } from './components/CanvasViewport';
-import { CameraModal } from './components/CameraModal';
 import { ExportModal } from './components/ExportModal';
-import { GuideAndStepsPanel } from './components/GuideAndStepsPanel';
+import { EyedropperRecipeCard } from './components/EyedropperRecipeCard';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { PaletteMixingPanel } from './components/PaletteMixingPanel';
-import { SizeBrushPanel } from './components/SizeBrushPanel';
-
-const LazyWatercolorQaModal = lazy(() =>
-  import('./components/WatercolorQaModal').then((m) => ({ default: m.WatercolorQaModal }))
-);
+import { PaletteSelectorPanel } from './components/PaletteSelectorPanel';
+import { ValueAndWashTabs } from './components/ValueAndWashTabs';
 import {
+  DEFAULT_STUDIO_IMAGE_SRC,
   PALETTE_PRESETS,
-  SAMPLE_SCENES,
+  PAPER_SIZE_PRESETS,
   STANDARD_PIGMENTS,
-  STYLE_PRESETS,
 } from './data/pigments';
 import {
+  CanvasViewMode,
+  EyedropperSampleRadius,
   GridOverlayMode,
   MixingRecipe,
-  ModeShaderConfig,
   Pigment,
-  SampleScene,
-  StudioViewMode,
-  StylePresetId,
-  WatercolorSettings,
+  PinnedColorSample,
 } from './types/studio';
-import { buildPaletteGamutModel, hexToRgb, solveMixingRecipe } from './utils/colorScience';
 import {
-  applyPreAdjustments,
-  computeSizeMetrics,
-  fitRgbaToPaperAspect,
-  hydratePipelineOutputs,
-  PipelineOutputs,
-  resizeRgba,
-  runWatercolorPipelineRaw,
-} from './utils/watercolorEngine';
+  DEFAULT_PAPER_WHITE_RGB,
+  estimatePaperWhiteRgb,
+  hexToRgb,
+  sampleAreaTextureAware,
+  srgbToOklab,
+} from './utils/colorScience';
+import { solveFastMixingRecipe } from './utils/gamutLutBuilder';
 import {
-  recommendStylePresetForImage,
-  WebGLWatercolorEngine,
-} from './utils/webglWatercolor';
-import type { WorkerRequest, WorkerResponse } from './workers/watercolor.worker';
+  AnalysisWorkerRequest,
+  AnalysisWorkerResponse,
+  hydrateAnalysisOutputs,
+  HydratedAnalysisOutputs,
+  runAnalysisPipelineRaw,
+} from './workers/analysis.worker';
 
-const STORAGE_CUSTOM_PIGMENTS = 'atelier_wash_custom_pigments_v1';
-const STORAGE_ACTIVE_PIGMENTS = 'atelier_wash_active_pigments_v1';
+const STORAGE_CUSTOM_PIGMENTS = 'atelier_wash_v3_custom_pigments';
+const STORAGE_ACTIVE_PIGMENTS = 'atelier_wash_v3_active_pigments';
+const STORAGE_ACTIVE_PRESET = 'atelier_wash_v3_active_preset';
 
-const DEFAULT_SETTINGS: WatercolorSettings = {
-  stylePresetId: 'standard',
-  paperPresetId: 'f4',
-  paperWidthCm: 33.3,
-  paperHeightCm: 24.2,
-  aspectFitMode: 'original',
-  cmGridStepCm: 2,
-  simplificationPresetId: 'balanced',
-  simplificationScale: 2,
-  preExposure: 0,
-  preContrast: 0,
-  preWarmth: 0,
-  preShadowLift: 28,
-  preHighlightCompress: 24,
-  preLocalContrast: 22,
-  preAutoWhiteBalance: false,
-  detailOffset: 0,
-  brushOffset: 0,
-  wetnessSpread: 50,
-  washTransparency: 24,
-  wetEdgeIntensity: 55,
-  paperGrain: 45,
-  inkLineStrength: 65,
-  paletteRemapStrength: 58,
-  pigmentLiner: {
-    enabled: false,
-    nibPreset: '0.3',
-    shadowMode: 'contour-with-hatching',
-    replaceDarkWashWithHatch: true,
-  },
-  debugPass: 4,
-  valueSteps: 5,
-  sketchSensitivity: 55,
-  sketchSimplification: 52,
-  sketchWeight: 74,
-  sketchShadowBoundary: false,
-  sketchPencilTexture: true,
-};
+type InspectorTab = 'palette' | 'eyedropper' | 'value';
 
-type InspectorTab = 'size' | 'palette' | 'guides';
+/**
+ * Pick 3 harmonious, hue-diverse chromatic pigments for the Random 3-Color Challenge,
+ * optionally adding Neutral Tint for ink lines and deep darks.
+ */
+function pickRandomTriadIds(allPigments: Pigment[], includeBlack: boolean): string[] {
+  const chromatic = allPigments.filter((p) => {
+    if (p.id === 'buff-titanium' || p.id === 'neutral-tint' || p.id === 'paynes-gray' || p.id === 'sepia') {
+      return false;
+    }
+    const [, a, b] = srgbToOklab(...p.rgb);
+    return Math.hypot(a, b) > 0.04;
+  });
+
+  if (chromatic.length < 3) {
+    return allPigments.slice(0, 3).map((p) => p.id);
+  }
+
+  // Group into 3 broad hue sectors (Yellow/Orange, Red/Magenta/Violet, Blue/Green)
+  const sectorA: Pigment[] = [];
+  const sectorB: Pigment[] = [];
+  const sectorC: Pigment[] = [];
+
+  for (const p of chromatic) {
+    const [, a, b] = srgbToOklab(...p.rgb);
+    let deg = (Math.atan2(b, a) * 180) / Math.PI;
+    if (deg < 0) deg += 360;
+    if (deg >= 45 && deg < 135) {
+      sectorA.push(p); // yellows / ochres / warm greens
+    } else if (deg >= 315 || deg < 45) {
+      sectorB.push(p); // reds / roses / oranges
+    } else {
+      sectorC.push(p); // blues / cyans / greens / violets
+    }
+  }
+
+  const pickOne = (list: Pigment[], fallback: Pigment[]) => {
+    const src = list.length > 0 ? list : fallback;
+    return src[Math.floor(Math.random() * src.length)];
+  };
+
+  const first = pickOne(sectorA, chromatic);
+  const second = pickOne(
+    sectorB.filter((p) => p.id !== first.id),
+    chromatic.filter((p) => p.id !== first.id)
+  );
+  const third = pickOne(
+    sectorC.filter((p) => p.id !== first.id && p.id !== second.id),
+    chromatic.filter((p) => p.id !== first.id && p.id !== second.id)
+  );
+
+  const ids = [first.id, second.id, third.id];
+  if (includeBlack) {
+    const blackPigment =
+      allPigments.find((p) => p.id === 'neutral-tint') ??
+      allPigments.find((p) => p.id === 'paynes-gray');
+    if (blackPigment && !ids.includes(blackPigment.id)) {
+      ids.push(blackPigment.id);
+    }
+  }
+  return ids;
+}
 
 export default function App() {
   const [customPigments, setCustomPigments] = useState<Pigment[]>(() => {
@@ -105,7 +120,14 @@ export default function App() {
     }
   });
 
-  const [activePresetId, setActivePresetId] = useState<string>('classic-12');
+  const [activePresetId, setActivePresetId] = useState<string>(() => {
+    try {
+      return localStorage.getItem(STORAGE_ACTIVE_PRESET) || PALETTE_PRESETS[0].id;
+    } catch {
+      return PALETTE_PRESETS[0].id;
+    }
+  });
+
   const [activePigmentIds, setActivePigmentIds] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem(STORAGE_ACTIVE_PIGMENTS);
@@ -119,6 +141,8 @@ export default function App() {
     return PALETTE_PRESETS[0].pigmentIds;
   });
 
+  const [includeBlackInChallenge, setIncludeBlackInChallenge] = useState<boolean>(false);
+
   const allPigments = useMemo(
     () => [...STANDARD_PIGMENTS, ...customPigments],
     [customPigments]
@@ -129,85 +153,66 @@ export default function App() {
     [allPigments, activePigmentIds]
   );
 
+  const activePaletteLabel = useMemo(() => {
+    if (activePresetId === 'all') return `전체 물감 (${activePigments.length}색)`;
+    if (activePresetId === 'random-challenge') {
+      return `랜덤 3색 챌린지 (${activePigments.length}색)`;
+    }
+    const found = PALETTE_PRESETS.find((p) => p.id === activePresetId);
+    return found ? found.badgeKo : `커스텀 (${activePigments.length}색)`;
+  }, [activePresetId, activePigments.length]);
+
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_CUSTOM_PIGMENTS, JSON.stringify(customPigments));
-    } catch {
-      // ignore quota errors
-    }
-  }, [customPigments]);
-
-  useEffect(() => {
-    try {
       localStorage.setItem(STORAGE_ACTIVE_PIGMENTS, JSON.stringify(activePigmentIds));
+      localStorage.setItem(STORAGE_ACTIVE_PRESET, activePresetId);
     } catch {
-      // ignore quota errors
+      // ignore storage errors
     }
-  }, [activePigmentIds]);
+  }, [customPigments, activePigmentIds, activePresetId]);
 
-  // Studio State
-  const [settings, setSettings] = useState<WatercolorSettings>(DEFAULT_SETTINGS);
-  const [viewMode, setViewMode] = useState<StudioViewMode>('watercolor');
-  const [gridMode, setGridMode] = useState<GridOverlayMode>('thirds');
-  const [gridDark, setGridDark] = useState(false);
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('size');
+  // View & Analysis State
+  const [viewMode, setViewMode] = useState<CanvasViewMode>('limited');
+  const [notanColorMode, setNotanColorMode] = useState<'grayscale' | 'color'>('grayscale');
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('palette');
   const [isMobileSheetOpen, setIsMobileSheetOpen] = useState(false);
-  const [activeStepIndex, setActiveStepIndex] = useState<number>(0);
-  const [stepMaskMode, setStepMaskMode] = useState<'cumulative' | 'isolated'>('cumulative');
 
-  // Style exploration & comparison state
-  const [previousStyleId, setPreviousStyleId] = useState<StylePresetId | null>(null);
-  const [recommendedStyleId, setRecommendedStyleId] = useState<StylePresetId | null>(null);
-  const [pinnedStyles, setPinnedStyles] = useState<StylePresetId[]>(['landscape', 'urban']);
-  const [isHoldingOriginal, setIsHoldingOriginal] = useState(false);
-  const [presetThumbnails, setPresetThumbnails] = useState<Partial<Record<StylePresetId, string>>>({});
+  const [paletteBlendPercent, setPaletteBlendPercent] = useState<number>(100);
+  const [quickWashPreviewEnabled, setQuickWashPreviewEnabled] = useState<boolean>(false);
+  const [isHoldingOriginal, setIsHoldingOriginal] = useState<boolean>(false);
 
-  const isDebugQuery = useMemo(() => {
-    if (typeof window === 'undefined') return false;
-    return new URLSearchParams(window.location.search).get('debug') === '1';
-  }, []);
+  // Composition Grid & Paper Size
+  const [gridMode, setGridMode] = useState<GridOverlayMode>('thirds');
+  const [paperPresetId, setPaperPresetId] = useState<string>('f4');
+  const [cmGridStepCm, setCmGridStepCm] = useState<1 | 2 | 5>(2);
+  const [gridDark, setGridDark] = useState<boolean>(false);
 
-  const isQaQuery = useMemo(() => {
-    if (typeof window === 'undefined') return false;
-    return new URLSearchParams(window.location.search).get('qa') === '1';
-  }, []);
+  const activePaperPreset =
+    PAPER_SIZE_PRESETS.find((p) => p.id === paperPresetId) ?? PAPER_SIZE_PRESETS[3];
 
-  const [isQaOpen, setIsQaOpen] = useState(false);
-  const [qaModeOverrides, setQaModeOverrides] = useState<
-    Partial<Record<StylePresetId, Partial<ModeShaderConfig>>>
-  >({});
-
-  // Source Image State (up to 1400px max working buffer)
-  const [activeSampleId, setActiveSampleId] = useState<string | null>(SAMPLE_SCENES[0].id);
+  // Source Image & Paper White Calibration (W_paper)
   const [sourceImageData, setSourceImageData] = useState<ImageData | null>(null);
-  const [sourceVersion, setSourceVersion] = useState<number>(0);
-  const [outputs, setOutputs] = useState<PipelineOutputs | null>(null);
+  const [autoPaperWhiteRgb, setAutoPaperWhiteRgb] =
+    useState<[number, number, number]>(DEFAULT_PAPER_WHITE_RGB);
+  const [paperWhiteRgb, setPaperWhiteRgb] =
+    useState<[number, number, number]>(DEFAULT_PAPER_WHITE_RGB);
+  const [isPickingPaperWhite, setIsPickingPaperWhite] = useState<boolean>(false);
+
+  // Analysis Outputs
+  const [outputs, setOutputs] = useState<HydratedAnalysisOutputs | null>(null);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
-  const [isHighResReady, setIsHighResReady] = useState<boolean>(false);
 
-  // WebGL2 Engine instance (with automatic 2D CPU fallback)
-  const webglEngineRef = useRef<WebGLWatercolorEngine | null>(null);
-  const [isWebGL2Supported, setIsWebGL2Supported] = useState<boolean>(true);
-  const [contextRestoreTick, setContextRestoreTick] = useState<number>(0);
+  // Eyedropper & 5-Pin System
+  const [isEyedropperEnabled, setIsEyedropperEnabled] = useState<boolean>(true);
+  const [sampleRadius, setSampleRadius] = useState<EyedropperSampleRadius>(11);
+  const [hoveredRecipe, setHoveredRecipe] = useState<MixingRecipe | null>(null);
+  const [pinnedSamples, setPinnedSamples] = useState<PinnedColorSample[]>([]);
+  const [selectedPinId, setSelectedPinId] = useState<string | null>(null);
+  const [inspectedDominantOverride, setInspectedDominantOverride] =
+    useState<MixingRecipe | null>(null);
 
-  useEffect(() => {
-    try {
-      webglEngineRef.current = new WebGLWatercolorEngine({
-        onContextRestored: () => {
-          setIsWebGL2Supported(true);
-          setContextRestoreTick((t) => t + 1);
-        },
-      });
-      setIsWebGL2Supported(true);
-    } catch {
-      webglEngineRef.current = null;
-      setIsWebGL2Supported(false);
-    }
-    return () => {
-      webglEngineRef.current?.dispose();
-      webglEngineRef.current = null;
-    };
-  }, []);
+  const [isExportOpen, setIsExportOpen] = useState(false);
 
   // Spacebar Hold-to-Compare
   useEffect(() => {
@@ -215,16 +220,18 @@ export default function App() {
       if (
         e.code === 'Space' &&
         !e.repeat &&
-        !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement)
+        !(
+          e.target instanceof HTMLInputElement ||
+          e.target instanceof HTMLTextAreaElement ||
+          e.target instanceof HTMLSelectElement
+        )
       ) {
         e.preventDefault();
         setIsHoldingOriginal(true);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space') {
-        setIsHoldingOriginal(false);
-      }
+      if (e.code === 'Space') setIsHoldingOriginal(false);
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
@@ -234,51 +241,13 @@ export default function App() {
     };
   }, []);
 
-  // Eyedropper (target crosshair only shown while Palette recipe panel is active & eyedropper enabled)
-  const [isEyedropperEnabled, setIsEyedropperEnabled] = useState<boolean>(true);
-  const [eyedropperPoint, setEyedropperPoint] = useState<{ x: number; y: number } | null>(null);
-  const [pickedRgb, setPickedRgb] = useState<[number, number, number] | null>(null);
-  const [isLargeScreen, setIsLargeScreen] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
-  );
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const mq = window.matchMedia('(min-width: 1024px)');
-    const onChange = () => setIsLargeScreen(mq.matches);
-    onChange();
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, []);
-
-  // Modals
-  const [isCameraOpen, setIsCameraOpen] = useState(false);
-  const [isExportOpen, setIsExportOpen] = useState(false);
-
-  // Palette gamut model
-  const gamutSignature = useMemo(
-    () => activePigments.map((p) => `${p.id}:${p.hex}`).join('|'),
-    [activePigments]
-  );
-
-  const gamutModel = useMemo(
-    () => buildPaletteGamutModel(activePigments),
-    [activePigments]
-  );
-
-  const pickedRecipe: MixingRecipe | null = useMemo(() => {
-    if (!pickedRgb) return null;
-    return solveMixingRecipe(pickedRgb, gamutModel);
-  }, [pickedRgb, gamutModel]);
-
-  // Immediate downsampling + auto style recommendation on photo ingest
   const ingestDrawableAsSource = useCallback((drawable: HTMLImageElement | HTMLCanvasElement) => {
     const rawW = drawable instanceof HTMLImageElement ? drawable.naturalWidth : drawable.width;
     const rawH = drawable instanceof HTMLImageElement ? drawable.naturalHeight : drawable.height;
     if (!rawW || !rawH) return;
 
-    const MAX_INGEST_DIM = 1400;
-    const scale = Math.min(1, MAX_INGEST_DIM / Math.max(rawW, rawH));
+    const MAX_DIM = 1400;
+    const scale = Math.min(1, MAX_DIM / Math.max(rawW, rawH));
     const w = Math.max(120, Math.round(rawW * scale));
     const h = Math.max(120, Math.round(rawH * scale));
 
@@ -290,85 +259,28 @@ export default function App() {
     ctx.drawImage(drawable, 0, 0, w, h);
     const imgData = ctx.getImageData(0, 0, w, h);
 
-    const rec = recommendStylePresetForImage(imgData.data, w, h);
-    setRecommendedStyleId(rec);
+    const estPaper = estimatePaperWhiteRgb(imgData.data, w, h);
+    setAutoPaperWhiteRgb(estPaper);
+    setPaperWhiteRgb(estPaper);
+    setIsPickingPaperWhite(false);
     setSourceImageData(imgData);
-    setSourceVersion((v) => v + 1);
-    setEyedropperPoint(null);
-    setPickedRgb(null);
+    setPinnedSamples([]);
+    setSelectedPinId(null);
+    setHoveredRecipe(null);
+    setInspectedDominantOverride(null);
+    setQuickWashPreviewEnabled(false);
   }, []);
 
-  // Render mini thumbnails for all 6 subject modes whenever photo or palette changes
+  // Load initial clean studio canvas on mount without cluttering UI with a sample menu
   useEffect(() => {
-    if (!sourceImageData || !webglEngineRef.current || webglEngineRef.current.isContextLostState()) {
-      setPresetThumbnails({});
-      return;
-    }
-
-    const tiny = resizeRgba(
-      sourceImageData.data,
-      sourceImageData.width,
-      sourceImageData.height,
-      128
-    );
-    const canvas = document.createElement('canvas');
-    canvas.width = tiny.width;
-    canvas.height = tiny.height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const urls: Partial<Record<StylePresetId, string>> = {};
-    try {
-      for (const preset of STYLE_PRESETS) {
-        const thumbSettings: WatercolorSettings = {
-          ...DEFAULT_SETTINGS,
-          stylePresetId: preset.id,
-          pigmentLiner: {
-            ...DEFAULT_SETTINGS.pigmentLiner,
-            enabled: preset.id === 'urban',
-          },
-          debugPass: 4,
-        };
-        const outBuf = webglEngineRef.current.render(
-          tiny.data,
-          {
-            sourceKey: `thumb-${sourceVersion}`,
-            width: tiny.width,
-            height: tiny.height,
-            brushScaleRatio: 0.72,
-            settings: thumbSettings,
-            isInteractiveProxy: true,
-          },
-          gamutModel,
-          gamutSignature
-        );
-        ctx.putImageData(new ImageData(new Uint8ClampedArray(outBuf), tiny.width, tiny.height), 0, 0);
-        urls[preset.id] = canvas.toDataURL('image/jpeg', 0.82);
-      }
-      setPresetThumbnails(urls);
-    } catch {
-      // ignore thumbnail fallback errors
-    }
-  }, [sourceImageData, sourceVersion, gamutModel, gamutSignature, contextRestoreTick]);
-
-  const loadSampleScene = useCallback(
-    (scene: SampleScene) => {
-      setActiveSampleId(scene.id);
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => ingestDrawableAsSource(img);
-      img.src = scene.src;
-    },
-    [ingestDrawableAsSource]
-  );
-
-  useEffect(() => {
-    loadSampleScene(SAMPLE_SCENES[0]);
-  }, [loadSampleScene]);
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => ingestDrawableAsSource(img);
+    img.src = DEFAULT_STUDIO_IMAGE_SRC;
+  }, [ingestDrawableAsSource]);
 
   const handleUploadFile = useCallback(
     (file: File) => {
-      setActiveSampleId(null);
       const url = URL.createObjectURL(file);
       const img = new Image();
       img.onload = () => {
@@ -381,28 +293,22 @@ export default function App() {
     [ingestDrawableAsSource]
   );
 
-  // Web Worker setup + WebGL2-accelerated 2-Stage Progressive Rendering
+  // Web Worker setup
   const workerRef = useRef<Worker | null>(null);
-  const jobIdRef = useRef(0);
-  const hqJobIdRef = useRef(0);
+  const jobIdRef = useRef<number>(0);
 
   useEffect(() => {
     if (typeof Worker === 'undefined') return;
     try {
-      const worker = new Worker(new URL('./workers/watercolor.worker.ts', import.meta.url), {
+      const worker = new Worker(new URL('./workers/analysis.worker.ts', import.meta.url), {
         type: 'module',
       });
-      worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
-        const { jobId, result } = e.data;
-        if (jobId < jobIdRef.current) return;
-        const hydrated = hydratePipelineOutputs(result);
+      worker.onmessage = (e: MessageEvent<AnalysisWorkerResponse>) => {
+        const res = e.data;
+        if (res.jobId < jobIdRef.current) return;
+        const hydrated = hydrateAnalysisOutputs(res);
         setOutputs(hydrated);
-        if (jobId === hqJobIdRef.current) {
-          setIsProcessing(false);
-          setIsHighResReady(true);
-        } else {
-          setIsHighResReady(false);
-        }
+        setIsProcessing(false);
       };
       workerRef.current = worker;
       return () => {
@@ -417,215 +323,151 @@ export default function App() {
   useEffect(() => {
     if (!sourceImageData) return;
 
-    const dispatchRender = (targetMaxDim: number, isHq: boolean) => {
-      const nextJob = ++jobIdRef.current;
-      if (isHq) {
-        hqJobIdRef.current = nextJob;
-      }
+    const nextJob = ++jobIdRef.current;
+    setIsProcessing(true);
 
-      // Compute resized + aspect-fitted + pre-adjusted buffer once cleanly
-      const resized = resizeRgba(
-        sourceImageData.data,
-        sourceImageData.width,
-        sourceImageData.height,
-        targetMaxDim
-      );
-      const fitted = fitRgbaToPaperAspect(
-        resized.data,
-        resized.width,
-        resized.height,
-        settings.paperWidthCm,
-        settings.paperHeightCm,
-        settings.aspectFitMode
-      );
-      const adjusted = applyPreAdjustments(
-        fitted.data,
-        fitted.width,
-        fitted.height,
-        settings
-      );
-
-      let glWatercolor: Uint8ClampedArray | undefined;
-      let glSketch: Uint8ClampedArray | undefined;
-      let glLinerSheet: Uint8ClampedArray | undefined;
-      const engine = webglEngineRef.current;
-      if (engine && !engine.isContextLostState()) {
-        try {
-          const metrics = computeSizeMetrics(settings);
-          const srcKey = [
-            sourceVersion,
-            settings.aspectFitMode,
-            settings.paperWidthCm,
-            settings.paperHeightCm,
-            settings.preExposure,
-            settings.preContrast,
-            settings.preWarmth,
-            settings.preShadowLift,
-            settings.preHighlightCompress,
-            settings.preLocalContrast,
-            settings.preAutoWhiteBalance ? 1 : 0,
-          ].join('|');
-
-          const passParams = {
-            sourceKey: srcKey,
-            width: fitted.width,
-            height: fitted.height,
-            brushScaleRatio: metrics.brushScaleRatio,
-            settings,
-            modeOverride: qaModeOverrides[settings.stylePresetId],
-            isInteractiveProxy: !isHq,
-          };
-
-          glWatercolor = engine.render(
-            adjusted,
-            passParams,
-            gamutModel,
-            gamutSignature
-          );
-          if (settings.pigmentLiner.enabled) {
-            glLinerSheet = engine.renderLinerSheet(passParams);
-          }
-          glSketch = engine.renderSketch(passParams);
-        } catch {
-          if (!engine.isContextLostState()) {
-            webglEngineRef.current = null;
-            setIsWebGL2Supported(false);
-          }
-          glWatercolor = undefined;
-          glSketch = undefined;
-          glLinerSheet = undefined;
-        }
-      }
+    const timer = window.setTimeout(() => {
+      const copyBuf = new Uint8ClampedArray(sourceImageData.data).buffer;
+      const req: AnalysisWorkerRequest = {
+        jobId: nextJob,
+        sourceBuffer: copyBuf,
+        width: sourceImageData.width,
+        height: sourceImageData.height,
+        activePigments,
+        allPigments,
+        paperWhiteRgb,
+        quickWashPreviewEnabled,
+        paletteBlendStrength: paletteBlendPercent / 100,
+      };
 
       if (workerRef.current) {
-        const adjCopy = adjusted.slice().buffer;
-        const wcCopy = glWatercolor ? glWatercolor.slice().buffer : undefined;
-        const skCopy = glSketch ? glSketch.slice().buffer : undefined;
-        const lsCopy = glLinerSheet ? glLinerSheet.slice().buffer : undefined;
-        const transferList: Transferable[] = [adjCopy];
-        if (wcCopy) transferList.push(wcCopy);
-        if (skCopy) transferList.push(skCopy);
-        if (lsCopy) transferList.push(lsCopy);
-
-        const msg: WorkerRequest = {
-          jobId: nextJob,
-          sourceBuffer: adjCopy,
-          width: fitted.width,
-          height: fitted.height,
-          targetMaxDim,
-          settings,
-          activePigments,
-          precomputedAdjustedBuffer: adjCopy,
-          precomputedWatercolorBuffer: wcCopy,
-          precomputedSketchBuffer: skCopy,
-          precomputedLinerSheetBuffer: lsCopy,
-        };
-        workerRef.current.postMessage(msg, { transfer: transferList });
+        workerRef.current.postMessage(req, { transfer: [copyBuf] });
       } else {
-        const raw = runWatercolorPipelineRaw(
-          adjusted,
-          fitted.width,
-          fitted.height,
-          settings,
-          gamutModel,
-          adjusted,
-          glWatercolor,
-          glSketch,
-          glLinerSheet
-        );
+        const raw = runAnalysisPipelineRaw(req);
         if (nextJob >= jobIdRef.current) {
-          setOutputs(hydratePipelineOutputs(raw));
-          if (isHq) {
-            setIsProcessing(false);
-            setIsHighResReady(true);
-          }
+          setOutputs(hydrateAnalysisOutputs(raw));
+          setIsProcessing(false);
         }
       }
-    };
+    }, 12);
 
-    setIsProcessing(true);
-    setIsHighResReady(false);
-
-    const proxyTimer = window.setTimeout(() => {
-      dispatchRender(560, false);
-    }, 16);
-
-    const hqTimer = window.setTimeout(() => {
-      dispatchRender(1120, true);
-    }, 250);
-
-    return () => {
-      window.clearTimeout(proxyTimer);
-      window.clearTimeout(hqTimer);
-    };
+    return () => window.clearTimeout(timer);
   }, [
     sourceImageData,
-    sourceVersion,
-    settings,
     activePigments,
-    gamutModel,
-    gamutSignature,
-    qaModeOverrides,
-    contextRestoreTick,
+    allPigments,
+    paperWhiteRgb,
+    quickWashPreviewEnabled,
+    paletteBlendPercent,
   ]);
 
-  const autoLinerByUrbanRef = useRef<boolean>(false);
+  useEffect(() => {
+    if (!outputs?.lutModel) return;
+    setPinnedSamples((prev) =>
+      prev.map((pin) => ({
+        ...pin,
+        recipe: solveFastMixingRecipe(pin.sampledRgb, outputs.lutModel),
+      }))
+    );
+  }, [outputs?.lutModel]);
 
-  const handleUpdateSettings = (patch: Partial<WatercolorSettings>) => {
-    if (patch.pigmentLiner !== undefined) {
-      autoLinerByUrbanRef.current = false;
-    }
-    setSettings((prev) => ({ ...prev, ...patch }));
-  };
+  const sampleImageAt = useCallback(
+    (normX: number, normY: number): [number, number, number] | null => {
+      const target = outputs?.workingSourceData ?? sourceImageData;
+      if (!target) return null;
+      return sampleAreaTextureAware(
+        target.data,
+        target.width,
+        target.height,
+        normX,
+        normY,
+        sampleRadius
+      );
+    },
+    [outputs?.workingSourceData, sourceImageData, sampleRadius]
+  );
 
-  const handleSelectStylePreset = (presetId: StylePresetId) => {
-    const preset = STYLE_PRESETS.find((p) => p.id === presetId);
-    if (!preset) return;
-    if (presetId !== settings.stylePresetId) {
-      setPreviousStyleId(settings.stylePresetId);
-    }
-    setSettings((prev) => {
-      let nextLiner = prev.pigmentLiner;
-      if (presetId === 'urban') {
-        if (!prev.pigmentLiner.enabled) {
-          autoLinerByUrbanRef.current = true;
-          nextLiner = { ...prev.pigmentLiner, enabled: true };
-        }
-      } else if (autoLinerByUrbanRef.current) {
-        autoLinerByUrbanRef.current = false;
-        nextLiner = { ...prev.pigmentLiner, enabled: false };
+  const handleHoverColor = useCallback(
+    (normX: number, normY: number) => {
+      if (!outputs?.lutModel) return;
+      const rgb = sampleImageAt(normX, normY);
+      if (!rgb) return;
+      setHoveredRecipe(solveFastMixingRecipe(rgb, outputs.lutModel));
+    },
+    [outputs?.lutModel, sampleImageAt]
+  );
+
+  const handlePinColor = useCallback(
+    (normX: number, normY: number) => {
+      if (!outputs?.lutModel) return;
+      const rgb = sampleImageAt(normX, normY);
+      if (!rgb) return;
+      const recipe = solveFastMixingRecipe(rgb, outputs.lutModel);
+      const newPinId = `pin-${Date.now()}`;
+
+      setPinnedSamples((prev) => {
+        const trimmed = prev.length >= 5 ? prev.slice(1) : prev;
+        return [
+          ...trimmed,
+          {
+            id: newPinId,
+            index: trimmed.length + 1,
+            normX,
+            normY,
+            sampledRgb: rgb,
+            recipe,
+          },
+        ].map((p, i) => ({ ...p, index: i + 1 }));
+      });
+      setSelectedPinId(newPinId);
+      setInspectedDominantOverride(null);
+      setInspectorTab('eyedropper');
+      if (window.innerWidth < 1024) {
+        setIsMobileSheetOpen(true);
       }
+    },
+    [outputs?.lutModel, sampleImageAt]
+  );
 
-      return {
-        ...prev,
-        stylePresetId: presetId,
-        pigmentLiner: nextLiner,
-      };
-    });
-  };
-
-  const handleSwapPreviousStyle = () => {
-    if (!previousStyleId || previousStyleId === settings.stylePresetId) return;
-    handleSelectStylePreset(previousStyleId);
-  };
-
-  const handleTogglePinStyle = (presetId: StylePresetId) => {
-    setPinnedStyles((prev) => {
-      if (prev.includes(presetId)) {
-        return prev.filter((id) => id !== presetId);
-      }
-      if (prev.length >= 2) {
-        return [prev[1], presetId];
-      }
-      return [...prev, presetId];
-    });
-  };
+  const handlePickPaperWhite = useCallback(
+    (normX: number, normY: number) => {
+      const target = outputs?.workingSourceData ?? sourceImageData;
+      if (!target) return;
+      const rgb = sampleAreaTextureAware(target.data, target.width, target.height, normX, normY, 7);
+      setPaperWhiteRgb(rgb);
+      setIsPickingPaperWhite(false);
+    },
+    [outputs?.workingSourceData, sourceImageData]
+  );
 
   const handleSelectPreset = (presetId: string) => {
     const preset = PALETTE_PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
     setActivePresetId(presetId);
     setActivePigmentIds(preset.pigmentIds);
+  };
+
+  const handleRollRandomTriad = (includeBlack: boolean) => {
+    const rolled = pickRandomTriadIds(allPigments, includeBlack);
+    setActivePresetId('random-challenge');
+    setActivePigmentIds(rolled);
+  };
+
+  const handleToggleIncludeBlackInChallenge = () => {
+    const next = !includeBlackInChallenge;
+    setIncludeBlackInChallenge(next);
+    if (activePresetId === 'random-challenge') {
+      const blackId =
+        allPigments.find((p) => p.id === 'neutral-tint')?.id ??
+        allPigments.find((p) => p.id === 'paynes-gray')?.id;
+      if (blackId) {
+        setActivePigmentIds((prev) => {
+          if (next) return prev.includes(blackId) ? prev : [...prev, blackId];
+          const filtered = prev.filter((id) => id !== blackId);
+          return filtered.length > 0 ? filtered : prev;
+        });
+      }
+    }
   };
 
   const handleTogglePigment = (pigmentId: string) => {
@@ -650,6 +492,7 @@ export default function App() {
       opacity: 'semi-transparent',
       granulating: false,
       temperature: 'neutral',
+      tintStrength: 1.0,
       isCustom: true,
     };
     setCustomPigments((prev) => [...prev, newPigment]);
@@ -676,27 +519,29 @@ export default function App() {
 
   const renderInspectorContent = () => (
     <>
-      {inspectorTab === 'size' && (
-        <SizeBrushPanel
-          settings={settings}
-          sizeMetrics={outputs?.sizeMetrics ?? null}
-          recommendedStyleId={recommendedStyleId}
-          isDebugQuery={isDebugQuery}
-          onSelectStylePreset={handleSelectStylePreset}
-          onUpdate={handleUpdateSettings}
-        />
-      )}
-
       {inspectorTab === 'palette' && (
-        <PaletteMixingPanel
+        <PaletteSelectorPanel
           allPigments={allPigments}
           activePigmentIds={activePigmentIds}
           activePresetId={activePresetId}
-          remapStrength={settings.paletteRemapStrength}
-          onChangeRemapStrength={(val) =>
-            handleUpdateSettings({ paletteRemapStrength: val })
+          paletteBlendPercent={paletteBlendPercent}
+          onChangePaletteBlend={setPaletteBlendPercent}
+          showGamutWarning={viewMode === 'gamut'}
+          onToggleGamutWarning={() =>
+            setViewMode((m) => (m === 'gamut' ? 'limited' : 'gamut'))
           }
+          gamutSummary={outputs?.gamutSummary ?? null}
+          paperWhiteRgb={paperWhiteRgb}
+          isPickingPaperWhite={isPickingPaperWhite}
+          onTogglePickPaperWhite={() => setIsPickingPaperWhite((v) => !v)}
+          onResetAutoPaperWhite={() => {
+            setPaperWhiteRgb(autoPaperWhiteRgb);
+            setIsPickingPaperWhite(false);
+          }}
           onSelectPreset={handleSelectPreset}
+          onRollRandomTriad={handleRollRandomTriad}
+          includeBlackInChallenge={includeBlackInChallenge}
+          onToggleIncludeBlackInChallenge={handleToggleIncludeBlackInChallenge}
           onTogglePigment={handleTogglePigment}
           onAddCustomPigment={handleAddCustomPigment}
           onRemoveCustomPigment={handleRemoveCustomPigment}
@@ -704,29 +549,47 @@ export default function App() {
             setActivePresetId('all');
             setActivePigmentIds(allPigments.map((p) => p.id));
           }}
-          pickedRecipe={pickedRecipe}
-          isEyedropperEnabled={isEyedropperEnabled}
-          onToggleEyedropper={() => setIsEyedropperEnabled((prev) => !prev)}
-          onClearPickedColor={() => {
-            setEyedropperPoint(null);
-            setPickedRgb(null);
-          }}
-          dominantSwatches={outputs?.dominantSwatches ?? []}
         />
       )}
 
-      {inspectorTab === 'guides' && (
-        <GuideAndStepsPanel
-          settings={settings}
-          onUpdate={handleUpdateSettings}
-          washSteps={outputs?.washSteps ?? []}
-          activeStepIndex={activeStepIndex}
-          onSelectStep={setActiveStepIndex}
-          stepMaskMode={stepMaskMode}
-          onChangeStepMaskMode={setStepMaskMode}
-          onSwitchViewMode={(mode) => {
-            setViewMode(mode);
+      {inspectorTab === 'eyedropper' && (
+        <EyedropperRecipeCard
+          hoveredRecipe={hoveredRecipe}
+          pinnedSamples={pinnedSamples}
+          selectedPinId={selectedPinId}
+          onSelectPin={(id) => {
+            setSelectedPinId(id);
+            setInspectedDominantOverride(null);
           }}
+          onRemovePin={(id) => {
+            setPinnedSamples((prev) =>
+              prev.filter((p) => p.id !== id).map((p, idx) => ({ ...p, index: idx + 1 }))
+            );
+            if (selectedPinId === id) setSelectedPinId(null);
+          }}
+          onClearAllPins={() => {
+            setPinnedSamples([]);
+            setSelectedPinId(null);
+          }}
+          sampleRadius={sampleRadius}
+          onChangeSampleRadius={setSampleRadius}
+          isEyedropperEnabled={isEyedropperEnabled}
+          onToggleEyedropper={() => setIsEyedropperEnabled((v) => !v)}
+          dominantSwatches={outputs?.dominantSwatches ?? []}
+          onInspectDominantSwatch={(recipe) => {
+            setInspectedDominantOverride(recipe);
+          }}
+          inspectedOverride={inspectedDominantOverride}
+        />
+      )}
+
+      {inspectorTab === 'value' && (
+        <ValueAndWashTabs
+          viewMode={viewMode}
+          onChangeViewMode={setViewMode}
+          notanColorMode={notanColorMode}
+          onChangeNotanColorMode={setNotanColorMode}
+          washStages={outputs?.washStages ?? []}
         />
       )}
     </>
@@ -736,64 +599,53 @@ export default function App() {
     sourceImageData,
     outputs,
     isProcessing,
-    isHighResReady,
-    isWebGL2Supported,
     viewMode,
     onChangeViewMode: setViewMode,
-    activeStepIndex,
-    onChangeStepIndex: setActiveStepIndex,
-    stepMaskMode,
-    onChangeStepMaskMode: setStepMaskMode,
-    gridMode,
-    onChangeGridMode: setGridMode,
-    cmGridStepCm: settings.cmGridStepCm,
-    onChangeCmGridStep: (step: 1 | 2 | 5) => handleUpdateSettings({ cmGridStepCm: step }),
-    gridDark,
-    onToggleGridColor: () => setGridDark((d) => !d),
-    settings,
-    onUpdateSettings: handleUpdateSettings,
-    sizeMetrics: outputs?.sizeMetrics ?? null,
+    notanColorMode,
+    onChangeNotanColorMode: setNotanColorMode,
+    activePaletteLabel,
     activePigmentCount: activePigments.length,
-    isEyedropperEnabled,
-    onToggleEyedropper: () => setIsEyedropperEnabled((prev) => !prev),
-    eyedropperPoint:
-      isEyedropperEnabled && inspectorTab === 'palette' && (isLargeScreen || isMobileSheetOpen)
-        ? eyedropperPoint
-        : null,
-    onPickColor: (normX: number, normY: number, rgb: [number, number, number]) => {
-      if (!isEyedropperEnabled) return;
-      setEyedropperPoint({ x: normX, y: normY });
-      setPickedRgb(rgb);
-      setInspectorTab('palette');
-      if (window.innerWidth < 1024) {
-        setIsMobileSheetOpen(true);
-      }
-    },
-    onOpenCamera: () => setIsCameraOpen(true),
-    onUploadFile: handleUploadFile,
-    onSelectSample: loadSampleScene,
-    activeSampleId,
-    onSelectStylePreset: handleSelectStylePreset,
-    previousStyleId,
-    onSwapPreviousStyle: handleSwapPreviousStyle,
-    recommendedStyleId,
-    pinnedStyles,
-    onTogglePinStyle: handleTogglePinStyle,
-    presetThumbnails,
     isHoldingOriginal,
     onSetHoldingOriginal: setIsHoldingOriginal,
+    quickWashPreviewEnabled,
+    onToggleQuickWashPreview: () => setQuickWashPreviewEnabled((v) => !v),
+    isEyedropperEnabled,
+    onToggleEyedropper: () => setIsEyedropperEnabled((v) => !v),
+    isPickingPaperWhite,
+    pinnedSamples,
+    selectedPinId,
+    onHoverColor: handleHoverColor,
+    onHoverLeave: () => setHoveredRecipe(null),
+    onPinColor: handlePinColor,
+    onSelectPin: (id: string) => {
+      setSelectedPinId(id);
+      setInspectedDominantOverride(null);
+      setInspectorTab('eyedropper');
+    },
+    onPickPaperWhite: handlePickPaperWhite,
+    gridMode,
+    onChangeGridMode: setGridMode,
+    paperPresetId,
+    paperWidthCm: activePaperPreset.widthCm,
+    paperHeightCm: activePaperPreset.heightCm,
+    onSelectPaperPreset: setPaperPresetId,
+    cmGridStepCm,
+    onChangeCmGridStep: setCmGridStepCm,
+    gridDark,
+    onToggleGridColor: () => setGridDark((d) => !d),
+    onUploadFile: handleUploadFile,
   };
 
   return (
     <div className="min-h-screen bg-[#FAFAFA] text-[#111827] pb-20 lg:pb-8">
-      {/* Strict 3-Zone Top Bar Contract (Painter-focused only) */}
+      {/* Strict 3-Zone Top Bar Contract */}
       <header className="border-b border-zinc-200 bg-white">
         <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-8 px-4 py-3 sm:px-6">
           <a
             href="#studio"
             onClick={(e) => {
               e.preventDefault();
-              setViewMode('watercolor');
+              setViewMode('limited');
             }}
             className="font-display text-lg font-bold tracking-tight text-[#111827] whitespace-nowrap shrink-0"
           >
@@ -804,42 +656,42 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                setViewMode('watercolor');
-                setInspectorTab('size');
-              }}
-              className="hover:text-[#111827] transition-colors whitespace-nowrap shrink-0"
-            >
-              화풍 · 질감
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setViewMode('watercolor');
+                setViewMode('limited');
                 setInspectorTab('palette');
               }}
               className="hover:text-[#111827] transition-colors whitespace-nowrap shrink-0"
             >
-              팔레트 · 조색
+              제한 팔레트
             </button>
             <button
               type="button"
               onClick={() => {
-                setViewMode('value');
-                setInspectorTab('guides');
+                setInspectorTab('eyedropper');
+                setIsEyedropperEnabled(true);
               }}
               className="hover:text-[#111827] transition-colors whitespace-nowrap shrink-0"
             >
-              명암 · 밑그림
+              조색 스포이드
             </button>
             <button
               type="button"
               onClick={() => {
-                setViewMode('steps');
-                setInspectorTab('guides');
+                setViewMode('notan3');
+                setInspectorTab('value');
               }}
               className="hover:text-[#111827] transition-colors whitespace-nowrap shrink-0"
             >
-              레이어 가이드
+              계조 분석
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode('wash1');
+                setInspectorTab('value');
+              }}
+              className="hover:text-[#111827] transition-colors whitespace-nowrap shrink-0"
+            >
+              워시 순서
             </button>
           </nav>
 
@@ -850,64 +702,19 @@ export default function App() {
               className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#111827] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-zinc-800 whitespace-nowrap shrink-0"
             >
               <Download className="h-3.5 w-3.5" />
-              <span>레퍼런스 저장</span>
+              <span>작화 시트 저장</span>
             </button>
           </div>
         </div>
       </header>
 
-      {/* Main Studio Workspace (Desktop & Mobile Default) */}
+      {/* Main Studio Workspace */}
       <main
         id="studio"
         className={`mx-auto max-w-[1440px] px-4 py-4 sm:px-6 sm:py-6 ${
           isMobileSheetOpen ? 'hidden lg:block' : 'block'
         }`}
       >
-        {isQaQuery && (
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs">
-            <div className="flex items-center gap-2 text-blue-950">
-              <FlaskConical className="h-4 w-4 text-[#1D4ED8]" />
-              <span className="font-semibold">
-                개발자 수채화 품질 QA 스튜디오 활성화 (?qa=1)
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setIsQaOpen(true)}
-              className="rounded-lg bg-[#1D4ED8] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-700"
-            >
-              4분할 비교 · 자동 최적화 열기
-            </button>
-          </div>
-        )}
-        {isDebugQuery && (
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs">
-            <span className="font-semibold text-amber-900">
-              개발자 파이프라인 검증 (?debug=1)
-            </span>
-            <div className="flex flex-wrap items-center gap-1">
-              {([
-                [1, 'Pass 1 · 붓결 색면'],
-                [2, 'Pass 2 · 번짐·웻엣지'],
-                [3, 'Pass 3 · 선화·팔레트'],
-                [4, 'Pass 4 · 최종 출력'],
-              ] as const).map(([pass, label]) => (
-                <button
-                  key={pass}
-                  type="button"
-                  onClick={() => handleUpdateSettings({ debugPass: pass })}
-                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                    settings.debugPass === pass
-                      ? 'bg-amber-700 text-white'
-                      : 'bg-white text-amber-900 border border-amber-200 hover:bg-amber-100'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
           <div className="lg:col-span-7 xl:col-span-8">
             <CanvasViewport {...viewportProps} />
@@ -915,19 +722,6 @@ export default function App() {
 
           <aside className="hidden lg:block lg:col-span-5 xl:col-span-4 rounded-2xl border border-zinc-200 bg-white">
             <div className="grid grid-cols-3 gap-1 border-b border-zinc-200 p-1.5 bg-zinc-50 rounded-t-2xl">
-              <button
-                type="button"
-                onClick={() => setInspectorTab('size')}
-                className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
-                  inspectorTab === 'size'
-                    ? 'bg-white text-[#111827] shadow-xs'
-                    : 'text-zinc-600 hover:text-zinc-900'
-                }`}
-              >
-                <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
-                <span>화풍 · 크기</span>
-              </button>
-
               <button
                 type="button"
                 onClick={() => setInspectorTab('palette')}
@@ -938,20 +732,33 @@ export default function App() {
                 }`}
               >
                 <Palette className="h-3.5 w-3.5 shrink-0" />
-                <span>팔레트 · 조색</span>
+                <span>제한 팔레트</span>
               </button>
 
               <button
                 type="button"
-                onClick={() => setInspectorTab('guides')}
+                onClick={() => setInspectorTab('eyedropper')}
                 className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
-                  inspectorTab === 'guides'
+                  inspectorTab === 'eyedropper'
+                    ? 'bg-white text-[#111827] shadow-xs'
+                    : 'text-zinc-600 hover:text-zinc-900'
+                }`}
+              >
+                <Pipette className="h-3.5 w-3.5 shrink-0" />
+                <span>조색 스포이드</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setInspectorTab('value')}
+                className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                  inspectorTab === 'value'
                     ? 'bg-white text-[#111827] shadow-xs'
                     : 'text-zinc-600 hover:text-zinc-900'
                 }`}
               >
                 <Layers className="h-3.5 w-3.5 shrink-0" />
-                <span>명암 · 레이어</span>
+                <span>계조 · 워시</span>
               </button>
             </div>
 
@@ -962,7 +769,7 @@ export default function App() {
         </div>
       </main>
 
-      {/* Mobile Non-Occluding Split Workspace: Live Canvas Top + Parameter Controls Bottom */}
+      {/* Mobile Non-Occluding Split Dock */}
       {isMobileSheetOpen && (
         <div className="fixed inset-x-0 top-0 bottom-14 z-30 flex flex-col bg-[#FAFAFA] lg:hidden">
           <div className="shrink-0 border-b border-zinc-200 bg-white px-3 pt-2 pb-2">
@@ -972,11 +779,11 @@ export default function App() {
           <div className="flex min-h-0 flex-1 flex-col bg-white">
             <div className="flex shrink-0 items-center justify-between border-b border-zinc-200 px-4 py-2 bg-zinc-50">
               <span className="text-xs font-semibold text-zinc-900">
-                {inspectorTab === 'size'
-                  ? '화풍 스타일 · 묘사 밀도 · 화지'
-                  : inspectorTab === 'palette'
-                  ? '내 팔레트 · 조색 가이드'
-                  : '명암 밸류 · 밑그림 · 레이어'}
+                {inspectorTab === 'palette'
+                  ? '제한 팔레트 · 종이 여백 보정'
+                  : inspectorTab === 'eyedropper'
+                  ? '실시간 스포이드 조색 인스펙터'
+                  : '명암 계조 · 4단계 워시 순서'}
               </span>
               <button
                 type="button"
@@ -984,7 +791,7 @@ export default function App() {
                 className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
               >
                 <ChevronDown className="h-3.5 w-3.5" />
-                <span>전체 캔버스 보기</span>
+                <span>메뉴 숨기기</span>
               </button>
             </div>
             <div className="flex-1 overflow-y-auto px-4 py-3">{renderInspectorContent()}</div>
@@ -992,36 +799,11 @@ export default function App() {
         </div>
       )}
 
-      {/* Mobile Bottom Thumb-Zone Navigation (Height = 56px <= 15% cap) */}
+      {/* Mobile Bottom Nav (Clean 3-Tab Studio Bar without Camera) */}
       <nav
-        aria-label="모바일 빠른 작업 메뉴"
-        className="fixed bottom-0 left-0 right-0 z-50 grid h-14 grid-cols-4 border-t border-zinc-200 bg-white/95 backdrop-blur-md lg:hidden"
+        aria-label="모바일 스튜디오 메뉴"
+        className="fixed bottom-0 left-0 right-0 z-50 grid h-14 grid-cols-3 border-t border-zinc-200 bg-white/95 backdrop-blur-md lg:hidden"
       >
-        <button
-          type="button"
-          onClick={() => {
-            setIsMobileSheetOpen(false);
-            setIsCameraOpen(true);
-          }}
-          className="flex flex-col items-center justify-center gap-0.5 text-[#1D4ED8]"
-        >
-          <Camera className="h-5 w-5" />
-          <span className="text-[10px] font-semibold">카메라 촬영</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => openMobileTab('size')}
-          className={`flex flex-col items-center justify-center gap-0.5 ${
-            isMobileSheetOpen && inspectorTab === 'size'
-              ? 'text-[#1D4ED8] font-semibold'
-              : 'text-zinc-600'
-          }`}
-        >
-          <SlidersHorizontal className="h-5 w-5" />
-          <span className="text-[10px]">화풍 · 크기</span>
-        </button>
-
         <button
           type="button"
           onClick={() => openMobileTab('palette')}
@@ -1032,65 +814,49 @@ export default function App() {
           }`}
         >
           <Palette className="h-5 w-5" />
-          <span className="text-[10px]">팔레트 · 조색</span>
+          <span className="text-[10px]">제한 팔레트</span>
         </button>
 
         <button
           type="button"
-          onClick={() => openMobileTab('guides')}
+          onClick={() => openMobileTab('eyedropper')}
           className={`flex flex-col items-center justify-center gap-0.5 ${
-            isMobileSheetOpen && inspectorTab === 'guides'
+            isMobileSheetOpen && inspectorTab === 'eyedropper'
+              ? 'text-[#1D4ED8] font-semibold'
+              : 'text-zinc-600'
+          }`}
+        >
+          <Pipette className="h-5 w-5" />
+          <span className="text-[10px]">조색 스포이드</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => openMobileTab('value')}
+          className={`flex flex-col items-center justify-center gap-0.5 ${
+            isMobileSheetOpen && inspectorTab === 'value'
               ? 'text-[#1D4ED8] font-semibold'
               : 'text-zinc-600'
           }`}
         >
           <Layers className="h-5 w-5" />
-          <span className="text-[10px]">명암 · 레이어</span>
+          <span className="text-[10px]">계조 · 워시</span>
         </button>
       </nav>
 
-      {/* Modals */}
-      <CameraModal
-        isOpen={isCameraOpen}
-        onClose={() => setIsCameraOpen(false)}
-        onCaptureCanvas={(canvas) => {
-          setActiveSampleId(null);
-          ingestDrawableAsSource(canvas);
-        }}
-        onSelectFallbackFile={handleUploadFile}
-      />
-
+      {/* Export Modal */}
       <ExportModal
         isOpen={isExportOpen}
         onClose={() => setIsExportOpen(false)}
         outputs={outputs}
-        settings={settings}
+        activePigments={activePigments}
+        activePaletteLabel={activePaletteLabel}
+        pinnedSamples={pinnedSamples}
+        paperWidthCm={activePaperPreset.widthCm}
+        paperHeightCm={activePaperPreset.heightCm}
+        cmGridStepCm={cmGridStepCm}
         gridMode={gridMode}
       />
-
-      {isQaQuery && (
-        <Suspense fallback={null}>
-          <LazyWatercolorQaModal
-            isOpen={isQaOpen}
-            onClose={() => setIsQaOpen(false)}
-            studioSourceImageData={sourceImageData}
-            studioSettings={settings}
-            gamutModel={gamutModel}
-            gamutSignature={gamutSignature}
-            activeOverrides={qaModeOverrides}
-            onApplyModeOverride={(modeId, patch) => {
-              setQaModeOverrides((prev) => ({ ...prev, [modeId]: patch }));
-            }}
-            onResetModeOverride={(modeId) => {
-              setQaModeOverrides((prev) => {
-                const next = { ...prev };
-                delete next[modeId];
-                return next;
-              });
-            }}
-          />
-        </Suspense>
-      )}
 
       <OfflineIndicator />
     </div>
