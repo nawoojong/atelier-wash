@@ -206,9 +206,22 @@ export default function App() {
     };
   }, []);
 
-  // Eyedropper
+  // Eyedropper (target crosshair only shown while Palette recipe panel is active & eyedropper enabled)
+  const [isEyedropperEnabled, setIsEyedropperEnabled] = useState<boolean>(true);
   const [eyedropperPoint, setEyedropperPoint] = useState<{ x: number; y: number } | null>(null);
   const [pickedRgb, setPickedRgb] = useState<[number, number, number] | null>(null);
+  const [isLargeScreen, setIsLargeScreen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const onChange = () => setIsLargeScreen(mq.matches);
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
   // Modals
   const [isCameraOpen, setIsCameraOpen] = useState(false);
@@ -617,6 +630,12 @@ export default function App() {
             setActivePigmentIds(allPigments.map((p) => p.id));
           }}
           pickedRecipe={pickedRecipe}
+          isEyedropperEnabled={isEyedropperEnabled}
+          onToggleEyedropper={() => setIsEyedropperEnabled((prev) => !prev)}
+          onClearPickedColor={() => {
+            setEyedropperPoint(null);
+            setPickedRgb(null);
+          }}
           dominantSwatches={outputs?.dominantSwatches ?? []}
         />
       )}
@@ -660,8 +679,14 @@ export default function App() {
     onUpdateSettings: handleUpdateSettings,
     sizeMetrics: outputs?.sizeMetrics ?? null,
     activePigmentCount: activePigments.length,
-    eyedropperPoint,
+    isEyedropperEnabled,
+    onToggleEyedropper: () => setIsEyedropperEnabled((prev) => !prev),
+    eyedropperPoint:
+      isEyedropperEnabled && inspectorTab === 'palette' && (isLargeScreen || isMobileSheetOpen)
+        ? eyedropperPoint
+        : null,
     onPickColor: (normX: number, normY: number, rgb: [number, number, number]) => {
+      if (!isEyedropperEnabled) return;
       setEyedropperPoint({ x: normX, y: normY });
       setPickedRgb(rgb);
       setInspectorTab('palette');

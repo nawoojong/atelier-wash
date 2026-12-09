@@ -8,6 +8,7 @@ import {
   Plus,
   RotateCcw,
   Trash2,
+  X,
 } from 'lucide-react';
 import { PALETTE_PRESETS } from '../data/pigments';
 import { MixingRecipe, Pigment } from '../types/studio';
@@ -24,6 +25,9 @@ interface PaletteMixingPanelProps {
   onRemoveCustomPigment: (pigmentId: string) => void;
   onSelectAllPigments: () => void;
   pickedRecipe: MixingRecipe | null;
+  isEyedropperEnabled: boolean;
+  onToggleEyedropper: () => void;
+  onClearPickedColor: () => void;
   dominantSwatches: MixingRecipe[];
 }
 
@@ -39,6 +43,9 @@ export const PaletteMixingPanel: React.FC<PaletteMixingPanelProps> = ({
   onRemoveCustomPigment,
   onSelectAllPigments,
   pickedRecipe,
+  isEyedropperEnabled,
+  onToggleEyedropper,
+  onClearPickedColor,
   dominantSwatches,
 }) => {
   const [customName, setCustomName] = useState('');
@@ -57,19 +64,43 @@ export const PaletteMixingPanel: React.FC<PaletteMixingPanelProps> = ({
     <div className="flex flex-col gap-5">
       {/* Eyedropper Live Mixing Recipe */}
       <div>
-        <div className="mb-2 flex items-center justify-between">
+        <div className="mb-2 flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-sm font-semibold text-zinc-900">
             <Pipette className="h-4 w-4 text-[#1D4ED8]" />
             <span>스포이드 조색 레시피</span>
           </div>
-          <span className="text-[11px] text-zinc-500">캔버스 클릭 시 즉시 계산</span>
+          <div className="flex items-center gap-1.5">
+            {pickedRecipe && (
+              <button
+                type="button"
+                onClick={onClearPickedColor}
+                className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900"
+              >
+                <X className="h-3 w-3" />
+                <span>타겟 해제</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onToggleEyedropper}
+              className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                isEyedropperEnabled
+                  ? 'border-[#1D4ED8]/35 bg-[#1D4ED8]/8 text-[#1D4ED8]'
+                  : 'border-zinc-200 bg-zinc-50 text-zinc-500 hover:text-zinc-800'
+              }`}
+            >
+              {isEyedropperEnabled ? '켜짐' : '꺼짐'}
+            </button>
+          </div>
         </div>
 
         {pickedRecipe ? (
           <RecipeCard recipe={pickedRecipe} highlighted />
         ) : (
           <div className="rounded-xl border border-dashed border-zinc-300 bg-[#F4F5F7] px-3.5 py-4 text-center text-xs text-zinc-500">
-            왼쪽 그림에서 알고 싶은 색상을 클릭하면 현재 팔레트 기준의 조색 비율과 농도를 알려드립니다.
+            {isEyedropperEnabled
+              ? '왼쪽 그림에서 알고 싶은 색상을 클릭하면 현재 팔레트 기준의 조색 비율과 농도를 알려드립니다.'
+              : '스포이드가 꺼져 있습니다. 위 켜짐 버튼을 누르면 캔버스에서 색상을 추출할 수 있습니다.'}
           </div>
         )}
       </div>

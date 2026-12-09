@@ -46,6 +46,8 @@ interface CanvasViewportProps {
   onUpdateSettings: (patch: Partial<WatercolorSettings>) => void;
   sizeMetrics: SizeMetrics | null;
   activePigmentCount: number;
+  isEyedropperEnabled: boolean;
+  onToggleEyedropper: () => void;
   eyedropperPoint: { x: number; y: number } | null;
   onPickColor: (normX: number, normY: number, rgb: [number, number, number]) => void;
   onOpenCamera: () => void;
@@ -104,6 +106,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onUpdateSettings,
   sizeMetrics,
   activePigmentCount,
+  isEyedropperEnabled,
+  onToggleEyedropper,
   eyedropperPoint,
   onPickColor,
   onOpenCamera,
@@ -199,6 +203,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     if (viewMode === 'compare') {
       setIsDraggingSplit(true);
       setCompareSplit(Math.round(normX * 100));
+      return;
+    }
+
+    if (!isEyedropperEnabled) {
       return;
     }
 
@@ -480,20 +488,31 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             <span>꾹 눌러 원본</span>
           </button>
 
-          {!compactMobileDock && (
-            <div className="hidden xl:flex items-center gap-1.5 text-xs text-zinc-500 whitespace-nowrap">
-              {viewMode === 'compare' ? (
-                <>
-                  <MoveHorizontal className="h-3.5 w-3.5" />
-                  <span>좌우 드래그 비교</span>
-                </>
-              ) : (
-                <>
-                  <Pipette className="h-3.5 w-3.5" />
-                  <span>클릭해 조색 확인</span>
-                </>
-              )}
-            </div>
+          {viewMode === 'compare' ? (
+            !compactMobileDock && (
+              <div className="hidden xl:flex items-center gap-1.5 text-xs text-zinc-500 whitespace-nowrap">
+                <MoveHorizontal className="h-3.5 w-3.5" />
+                <span>좌우 드래그 비교</span>
+              </div>
+            )
+          ) : (
+            <button
+              type="button"
+              onClick={onToggleEyedropper}
+              title={
+                isEyedropperEnabled
+                  ? '스포이드 활성 상태 (클릭해 조색 확인, 다시 누르면 끄기)'
+                  : '스포이드 꺼짐 (누르면 캔버스 색상 추출 켜기)'
+              }
+              className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                isEyedropperEnabled
+                  ? 'border-[#1D4ED8]/40 bg-[#1D4ED8]/8 text-[#1D4ED8]'
+                  : 'border-zinc-200 bg-white text-zinc-500 hover:bg-zinc-50 hover:text-zinc-700'
+              }`}
+            >
+              <Pipette className="h-3.5 w-3.5" />
+              <span>스포이드 {isEyedropperEnabled ? 'ON' : 'OFF'}</span>
+            </button>
           )}
         </div>
       </div>
@@ -525,7 +544,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               }}
               className={`block h-auto w-auto max-w-full rounded-sm border border-zinc-300/80 bg-white select-none ${
                 compactMobileDock ? 'max-h-[30dvh]' : 'max-h-[58vh]'
-              } ${viewMode === 'compare' ? 'cursor-ew-resize' : 'cursor-crosshair'}`}
+              } ${
+                viewMode === 'compare'
+                  ? 'cursor-ew-resize'
+                  : isEyedropperEnabled
+                  ? 'cursor-crosshair'
+                  : 'cursor-default'
+              }`}
             />
 
             {renderGridSvg()}
