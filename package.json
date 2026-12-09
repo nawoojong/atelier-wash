@@ -11,6 +11,7 @@
     "lint": "tsc --noEmit",
     "test": "vitest run",
     "test:watercolor": "tsx tests/harness/runRegression.ts",
+    "test:watercolor:urban": "tsx tests/harness/runRegression.ts --mode=urban --golden-only",
     "optimize:watercolor": "tsx tests/optimizer/optimizePresets.ts"
   },
   "dependencies": {

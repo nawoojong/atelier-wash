@@ -54,6 +54,23 @@ interface RawImageBuffer {
   data: Uint8ClampedArray;
 }
 
+const BUILTIN_URBAN_GOLDENS = [
+  {
+    id: 'sample_02',
+    sampleId: 'botanical-still-life',
+    buttonLabel: '어반 골든 #2 (정물)',
+    goldenUrl: '/assets/aistudio/sample_02_golden_5b54a018.PNG',
+    goldenName: 'sample_02_golden.png',
+  },
+  {
+    id: 'sample_03',
+    sampleId: 'coastal-harbor',
+    buttonLabel: '어반 골든 #3 (항구)',
+    goldenUrl: '/assets/aistudio/sample_03_golden_d3f11d13.PNG',
+    goldenName: 'sample_03_golden.png',
+  },
+] as const;
+
 function drawRgbaToCanvas(
   canvas: HTMLCanvasElement | null,
   rgba: Uint8ClampedArray,
@@ -130,6 +147,7 @@ export const WatercolorQaModal: React.FC<WatercolorQaModalProps> = ({
   const [renderError, setRenderError] = useState<string | null>(null);
 
   const [isOptimizing, setIsOptimizing] = useState<boolean>(false);
+  const [optimizeBothUrban, setOptimizeBothUrban] = useState<boolean>(false);
   const [optProgress, setOptProgress] = useState<OptimizationProgress | null>(null);
   const [optResult, setOptResult] = useState<OptimizationResult | null>(null);
   const cancelOptRef = useRef<boolean>(false);
@@ -343,6 +361,24 @@ export const WatercolorQaModal: React.FC<WatercolorQaModalProps> = ({
       });
   };
 
+  const handleLoadBuiltinUrbanGolden = async (itemId: 'sample_02' | 'sample_03') => {
+    const preset = BUILTIN_URBAN_GOLDENS.find((g) => g.id === itemId);
+    if (!preset) return;
+    try {
+      setRenderError(null);
+      setQaModeId('urban');
+      setSourceChoice(preset.sampleId);
+      setEnableLiner(true);
+      setOptimizeBothUrban(true);
+      const buf = await loadImageElementFromUrl(preset.goldenUrl);
+      setGoldenBuffer(buf);
+      setGoldenFileName(preset.goldenName);
+      setOptResult(null);
+    } catch (err) {
+      setRenderError(err instanceof Error ? err.message : '내장 골든 이미지 로드 실패');
+    }
+  };
+
   const handleRunOptimization = async () => {
     if (!inputBuffer || !qaEngineRef.current || isOptimizing) return;
     cancelOptRef.current = false;
@@ -350,58 +386,66 @@ export const WatercolorQaModal: React.FC<WatercolorQaModalProps> = ({
     setOptResult(null);
 
     try {
-      const coarseInput = resizeRgba(inputBuffer.data, inputBuffer.width, inputBuffer.height, 512);
-      const coarseAdj = applyPreAdjustments(
-        coarseInput.data,
-        coarseInput.width,
-        coarseInput.height,
-        {
-          ...studioSettings,
-          preShadowLift: 28,
-          preHighlightCompress: 24,
-          preLocalContrast: 22,
-        }
-      );
-
-      const fineInput = resizeRgba(inputBuffer.data, inputBuffer.width, inputBuffer.height, 768);
-      const fineAdj = applyPreAdjustments(
-        fineInput.data,
-        fineInput.width,
-        fineInput.height,
-        {
-          ...studioSettings,
-          preShadowLift: 28,
-          preHighlightCompress: 24,
-          preLocalContrast: 22,
-        }
-      );
-
-      const refRaw = goldenBuffer ?? {
-        label: '원본 전처리 기준',
-        width: inputBuffer.width,
-        height: inputBuffer.height,
-        data: applyPreAdjustments(inputBuffer.data, inputBuffer.width, inputBuffer.height, {
-          ...studioSettings,
-          preShadowLift: 28,
-          preHighlightCompress: 24,
-          preLocalContrast: 22,
-        }),
+      const preOpts = {
+        ...studioSettings,
+        preShadowLift: 28,
+        preHighlightCompress: 24,
+        preLocalContrast: 22,
       };
 
-      const coarseGolden = fitCenterCropRgba(
-        refRaw.data,
-        refRaw.width,
-        refRaw.height,
-        coarseInput.width,
-        coarseInput.height
-      );
-      const fineGolden = fitCenterCropRgba(
-        refRaw.data,
-        refRaw.width,
-        refRaw.height,
-        fineInput.width,
-        fineInput.height
-      );
+      const pairEntries: Array<{
+        key: string;
+        coarseAdj: Uint8ClampedArray;
+        coarseW: number;
+        coarseH: number;
+        coarseGolden: Uint8ClampedArray;
+        fineAdj: Uint8ClampedArray;
+        fineW: number;
+        fineH: number;
+        fineGolden: Uint8ClampedArray;
+      }> = [];
+
+      const preparePair = (
+        key: string,
+        src: RawImageBuffer,
+        ref: RawImageBuffer
+      ) => {
+        const cIn = resizeRgba(src.data, src.width, src.height, 512);
+        const fIn = resizeRgba(src.data, src.width, src.height, 768);
+        return {
+          key,
+          coarseAdj: applyPreAdjustments(cIn.data, cIn.width, cIn.height, preOpts),
+          coarseW: cIn.width,
+          coarseH: cIn.height,
+          coarseGolden: fitCenterCropRgba(ref.data, ref.width, ref.height, cIn.width, cIn.height),
+          fineAdj: applyPreAdjustments(fIn.data, fIn.width, fIn.height, preOpts),
+          fineW: fIn.width,
+          fineH: fIn.height,
+          fineGolden: fitCenterCropRgba(ref.data, ref.width, ref.height, fIn.width, fIn.height),
+        };
+      };
+
+      if (optimizeBothUrban && qaModeId === 'urban') {
+        for (const item of BUILTIN_URBAN_GOLDENS) {
+          const scene = SAMPLE_SCENES.find((s) => s.id === item.sampleId);
+          if (!scene) continue;
+          const [inBuf, gBuf] = await Promise.all([
+            loadImageElementFromUrl(scene.src),
+            loadImageElementFromUrl(item.goldenUrl),
+          ]);
+          pairEntries.push(preparePair(item.id, inBuf, gBuf));
+        }
+      }
+
+      if (pairEntries.length === 0) {
+        const refRaw = goldenBuffer ?? {
+          label: '원본 전처리 기준',
+          width: inputBuffer.width,
+          height: inputBuffer.height,
+          data: applyPreAdjustments(inputBuffer.data, inputBuffer.width, inputBuffer.height, preOpts),
+        };
+        pairEntries.push(preparePair(sourceChoice, inputBuffer, refRaw));
+      }
 
       let evalIdx = 0;
       const evalSettings = buildEvalSettings(qaModeId);
@@ -415,31 +459,37 @@ export const WatercolorQaModal: React.FC<WatercolorQaModalProps> = ({
           const engine = qaEngineRef.current;
           if (!engine) return 999;
           const isCoarse = stage === 'coarse';
-          const buf = isCoarse ? coarseAdj : fineAdj;
-          const w = isCoarse ? coarseInput.width : fineInput.width;
-          const h = isCoarse ? coarseInput.height : fineInput.height;
-          const gBuf = isCoarse ? coarseGolden : fineGolden;
 
-          const out = engine.render(
-            buf,
-            {
-              sourceKey: `qa-opt-${stage}-${sourceChoice}`,
-              width: w,
-              height: h,
-              brushScaleRatio: 1.0,
-              settings: evalSettings,
-              modeOverride: vec,
-            },
-            gamutModel,
-            gamutSignature
-          );
+          let totalLoss = 0;
+          for (const pair of pairEntries) {
+            const buf = isCoarse ? pair.coarseAdj : pair.fineAdj;
+            const w = isCoarse ? pair.coarseW : pair.fineW;
+            const h = isCoarse ? pair.coarseH : pair.fineH;
+            const gBuf = isCoarse ? pair.coarseGolden : pair.fineGolden;
 
-          const res = evaluateWatercolorQuality(gBuf, out, w, h, qaModeId);
+            const out = engine.render(
+              buf,
+              {
+                sourceKey: `qa-opt-${stage}-${pair.key}`,
+                width: w,
+                height: h,
+                brushScaleRatio: 1.0,
+                settings: evalSettings,
+                modeOverride: vec,
+              },
+              gamutModel,
+              gamutSignature
+            );
+
+            const res = evaluateWatercolorQuality(gBuf, out, w, h, qaModeId);
+            totalLoss += res.totalLoss;
+          }
+
           evalIdx++;
           if (evalIdx % 2 === 0) {
             await new Promise<void>((r) => window.setTimeout(r, 0));
           }
-          return res.totalLoss;
+          return totalLoss / pairEntries.length;
         },
         onProgress: (prog) => {
           setOptProgress(prog);
@@ -562,7 +612,7 @@ export const WatercolorQaModal: React.FC<WatercolorQaModalProps> = ({
               </select>
             </div>
 
-            <div className="lg:col-span-3 space-y-1">
+            <div className="lg:col-span-3 space-y-1.5">
               <label className="block text-[11px] font-semibold text-zinc-700">
                 AI 정답지 (Golden Reference)
               </label>
@@ -581,7 +631,7 @@ export const WatercolorQaModal: React.FC<WatercolorQaModalProps> = ({
                 >
                   <Upload className="h-3.5 w-3.5 shrink-0" />
                   <span className="truncate">
-                    {goldenFileName ?? 'AI 정답지 업로드 (미지정 시 원본 비교)'}
+                    {goldenFileName ?? '정답지 업로드'}
                   </span>
                 </button>
                 {goldenBuffer && (
@@ -596,6 +646,18 @@ export const WatercolorQaModal: React.FC<WatercolorQaModalProps> = ({
                     해제
                   </button>
                 )}
+              </div>
+              <div className="flex items-center gap-1">
+                {BUILTIN_URBAN_GOLDENS.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => void handleLoadBuiltinUrbanGolden(item.id)}
+                    className="flex-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[10px] font-semibold text-blue-800 hover:bg-blue-100 truncate"
+                  >
+                    {item.buttonLabel}
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -621,6 +683,19 @@ export const WatercolorQaModal: React.FC<WatercolorQaModalProps> = ({
                   />
                   <span className="text-[11px] text-zinc-700">피그먼트 라이너</span>
                 </label>
+                {qaModeId === 'urban' && (
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={optimizeBothUrban}
+                      onChange={(e) => setOptimizeBothUrban(e.target.checked)}
+                      className="rounded border-zinc-300 text-[#1D4ED8]"
+                    />
+                    <span className="text-[11px] font-medium text-blue-800">
+                      어반 골든 2종(#2+#3) 동시 최적화
+                    </span>
+                  </label>
+                )}
               </div>
             </div>
           </div>

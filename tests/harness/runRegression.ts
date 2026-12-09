@@ -42,6 +42,7 @@ function parseCliArgs() {
   let modeFilter: WatercolorModeId | null = null;
   let aiJudge = false;
   let updateBaseline = false;
+  let goldenOnly = false;
 
   for (const arg of args) {
     if (arg.startsWith('--mode=')) {
@@ -51,9 +52,11 @@ function parseCliArgs() {
       aiJudge = true;
     } else if (arg === '--update-baseline') {
       updateBaseline = true;
+    } else if (arg === '--golden-only') {
+      goldenOnly = true;
     }
   }
-  return { modeFilter, aiJudge, updateBaseline };
+  return { modeFilter, aiJudge, updateBaseline, goldenOnly };
 }
 
 function listImageFiles(dir: string): string[] {
@@ -66,15 +69,17 @@ function listImageFiles(dir: string): string[] {
 
 function findMatchingGolden(modeDir: string, inputFileName: string): string | null {
   const stem = path.parse(inputFileName).name;
-  for (const ext of ['.png', '.jpg', '.jpeg', '.webp']) {
-    const candidate = path.join(modeDir, `${stem}${ext}`);
-    if (fs.existsSync(candidate)) return candidate;
+  for (const candidateStem of [stem, `${stem}_golden`]) {
+    for (const ext of ['.png', '.PNG', '.jpg', '.jpeg', '.webp']) {
+      const candidate = path.join(modeDir, `${candidateStem}${ext}`);
+      if (fs.existsSync(candidate)) return candidate;
+    }
   }
   return null;
 }
 
 async function main() {
-  const { modeFilter, aiJudge, updateBaseline } = parseCliArgs();
+  const { modeFilter, aiJudge, updateBaseline, goldenOnly } = parseCliArgs();
   const targetModes = modeFilter ? [modeFilter] : ALL_MODES;
 
   const inputFiles = listImageFiles(INPUTS_DIR);
@@ -97,7 +102,7 @@ async function main() {
   let hasFailures = false;
 
   console.log(
-    `[test:watercolor] Launching headless WebGL2 harness (${targetModes.length} modes × ${inputFiles.length} samples)...`
+    `[test:watercolor] Launching headless WebGL2 harness (${targetModes.length} modes × ${inputFiles.length} samples${goldenOnly ? ', golden-only' : ''})...`
   );
   await client.start();
 
@@ -110,6 +115,7 @@ async function main() {
         const inputPath = path.join(INPUTS_DIR, fileName);
         const goldenPath = findMatchingGolden(modeGoldenDir, fileName);
         const hasGoldenReference = Boolean(goldenPath);
+        if (goldenOnly && !hasGoldenReference) continue;
 
         const rendered = await client.renderFile(inputPath, {
           modeId,

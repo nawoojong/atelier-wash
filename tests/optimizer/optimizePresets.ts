@@ -66,9 +66,11 @@ function listInputFiles(): string[] {
 
 function findMatchingGolden(modeDir: string, inputFile: string): string | null {
   const stem = path.parse(inputFile).name;
-  for (const ext of ['.png', '.jpg', '.jpeg', '.webp']) {
-    const p = path.join(modeDir, `${stem}${ext}`);
-    if (fs.existsSync(p)) return p;
+  for (const candidateStem of [stem, `${stem}_golden`]) {
+    for (const ext of ['.png', '.PNG', '.jpg', '.jpeg', '.webp']) {
+      const p = path.join(modeDir, `${candidateStem}${ext}`);
+      if (fs.existsSync(p)) return p;
+    }
   }
   return null;
 }
@@ -94,21 +96,28 @@ async function main() {
   }
 
   const modeGoldenDir = path.join(GOLDEN_DIR, targetMode);
-  const pairs = inputFiles.map((fileName) => ({
+  const allPairs = inputFiles.map((fileName) => ({
     fileName,
     inputPath: path.join(INPUTS_DIR, fileName),
     goldenPath: findMatchingGolden(modeGoldenDir, fileName),
   }));
 
-  const goldenCount = pairs.filter((p) => p.goldenPath !== null).length;
-  if (goldenCount === 0 && !allowSelfRef) {
+  const goldenPairs = allPairs.filter((p) => p.goldenPath !== null);
+  if (goldenPairs.length === 0 && !allowSelfRef) {
     console.warn(
       `[optimize:watercolor] No AI golden reference PNGs found in ${modeGoldenDir}.\n` +
-        `Drop sample_01.png..sample_03.png into tests/fixtures/watercolor/golden/${targetMode}/, ` +
+        `Drop sample_02.png / sample_03.png into tests/fixtures/watercolor/golden/${targetMode}/, ` +
         `or pass --allow-self-ref to benchmark against pre-adjusted input.`
     );
     process.exit(1);
   }
+
+  const pairs = goldenPairs.length > 0 ? goldenPairs : allPairs;
+  console.log(
+    `[optimize:watercolor] Mode="${targetMode}" using ${pairs.length} pair(s): ${pairs
+      .map((p) => p.fileName)
+      .join(', ')}`
+  );
 
   const presetsJson = JSON.parse(fs.readFileSync(PRESETS_PATH, 'utf8')) as Record<
     WatercolorModeId,
