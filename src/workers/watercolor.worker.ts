@@ -14,6 +14,8 @@ export interface WorkerRequest {
   targetMaxDim: number;
   settings: WatercolorSettings;
   activePigments: Pigment[];
+  precomputedAdjustedBuffer?: ArrayBuffer;
+  precomputedWatercolorBuffer?: ArrayBuffer;
 }
 
 export interface WorkerResponse {
@@ -25,7 +27,17 @@ let cachedPigmentSignature = '';
 let cachedGamutModel: PaletteGamutModel | null = null;
 
 self.onmessage = (e: MessageEvent<WorkerRequest>) => {
-  const { jobId, sourceBuffer, width, height, targetMaxDim, settings, activePigments } = e.data;
+  const {
+    jobId,
+    sourceBuffer,
+    width,
+    height,
+    targetMaxDim,
+    settings,
+    activePigments,
+    precomputedAdjustedBuffer,
+    precomputedWatercolorBuffer,
+  } = e.data;
 
   const signature = activePigments.map((p) => `${p.id}:${p.hex}`).join('|');
   if (!cachedGamutModel || signature !== cachedPigmentSignature) {
@@ -33,15 +45,28 @@ self.onmessage = (e: MessageEvent<WorkerRequest>) => {
     cachedPigmentSignature = signature;
   }
 
-  const rawRgba = new Uint8ClampedArray(sourceBuffer);
-  const resized = resizeRgba(rawRgba, width, height, targetMaxDim);
+  let workingData: Uint8ClampedArray;
+  let workingW = width;
+  let workingH = height;
+
+  if (precomputedAdjustedBuffer && precomputedWatercolorBuffer) {
+    workingData = new Uint8ClampedArray(precomputedAdjustedBuffer);
+  } else {
+    const rawRgba = new Uint8ClampedArray(sourceBuffer);
+    const resized = resizeRgba(rawRgba, width, height, targetMaxDim);
+    workingData = resized.data;
+    workingW = resized.width;
+    workingH = resized.height;
+  }
 
   const result = runWatercolorPipelineRaw(
-    resized.data,
-    resized.width,
-    resized.height,
+    workingData,
+    workingW,
+    workingH,
     settings,
-    cachedGamutModel
+    cachedGamutModel,
+    precomputedAdjustedBuffer ? workingData : undefined,
+    precomputedWatercolorBuffer ? new Uint8ClampedArray(precomputedWatercolorBuffer) : undefined
   );
 
   const transferables: Transferable[] = [
@@ -50,6 +75,7 @@ self.onmessage = (e: MessageEvent<WorkerRequest>) => {
     result.valueBuffer.buffer,
     result.sketchBuffer.buffer,
     ...result.stepMaskBuffers.map((b) => b.buffer),
+    ...result.isolatedMaskBuffers.map((b) => b.buffer),
   ];
 
   const payload: WorkerResponse = { jobId, result };

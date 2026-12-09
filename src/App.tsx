@@ -1,51 +1,74 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Brush, Camera, ChevronDown, Download, ListOrdered, Palette } from 'lucide-react';
+import {
+  Camera,
+  ChevronDown,
+  Download,
+  Layers,
+  Palette,
+  SlidersHorizontal,
+} from 'lucide-react';
 import { CanvasViewport } from './components/CanvasViewport';
 import { CameraModal } from './components/CameraModal';
 import { ExportModal } from './components/ExportModal';
-import { GithubDeployModal } from './components/GithubDeployModal';
 import { GuideAndStepsPanel } from './components/GuideAndStepsPanel';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PaletteMixingPanel } from './components/PaletteMixingPanel';
 import { SizeBrushPanel } from './components/SizeBrushPanel';
-import { PALETTE_PRESETS, SAMPLE_SCENES, STANDARD_PIGMENTS } from './data/pigments';
+import {
+  PALETTE_PRESETS,
+  SAMPLE_SCENES,
+  STANDARD_PIGMENTS,
+  STYLE_PRESETS,
+} from './data/pigments';
 import {
   GridOverlayMode,
   MixingRecipe,
   Pigment,
   SampleScene,
   StudioViewMode,
+  StylePresetId,
   WatercolorSettings,
 } from './types/studio';
 import { buildPaletteGamutModel, hexToRgb, solveMixingRecipe } from './utils/colorScience';
 import {
+  applyPreAdjustments,
+  computeSizeMetrics,
+  fitRgbaToPaperAspect,
   hydratePipelineOutputs,
   PipelineOutputs,
   resizeRgba,
   runWatercolorPipelineRaw,
 } from './utils/watercolorEngine';
+import {
+  recommendStylePresetForImage,
+  WebGLWatercolorEngine,
+} from './utils/webglWatercolor';
 import type { WorkerRequest, WorkerResponse } from './workers/watercolor.worker';
 
 const STORAGE_CUSTOM_PIGMENTS = 'atelier_wash_custom_pigments_v1';
 const STORAGE_ACTIVE_PIGMENTS = 'atelier_wash_active_pigments_v1';
 
 const DEFAULT_SETTINGS: WatercolorSettings = {
+  stylePresetId: 'standard',
   paperPresetId: 'f4',
   paperWidthCm: 33.3,
   paperHeightCm: 24.2,
   aspectFitMode: 'original',
   cmGridStepCm: 2,
-  brushPresetId: 'medium',
-  brushTipMm: 6.5,
+  simplificationPresetId: 'balanced',
+  simplificationScale: 2,
   preExposure: 0,
   preContrast: 0,
   preWarmth: 0,
   detailOffset: 0,
   brushOffset: 0,
-  washTransparency: 28,
+  wetnessSpread: 50,
+  washTransparency: 24,
   wetEdgeIntensity: 55,
   paperGrain: 45,
-  paletteRemapStrength: 88,
+  inkLineStrength: 65,
+  paletteRemapStrength: 58,
+  debugPass: 4,
   valueSteps: 5,
   sketchSensitivity: 58,
   sketchWeight: 72,
@@ -111,13 +134,70 @@ export default function App() {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('size');
   const [isMobileSheetOpen, setIsMobileSheetOpen] = useState(false);
   const [activeStepIndex, setActiveStepIndex] = useState<number>(0);
+  const [stepMaskMode, setStepMaskMode] = useState<'cumulative' | 'isolated'>('cumulative');
+
+  // Style exploration & comparison state
+  const [previousStyleId, setPreviousStyleId] = useState<StylePresetId | null>(null);
+  const [recommendedStyleId, setRecommendedStyleId] = useState<StylePresetId | null>(null);
+  const [pinnedStyles, setPinnedStyles] = useState<StylePresetId[]>(['landscape', 'urban']);
+  const [isHoldingOriginal, setIsHoldingOriginal] = useState(false);
+  const [presetThumbnails, setPresetThumbnails] = useState<Partial<Record<StylePresetId, string>>>({});
+
+  const isDebugQuery = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('debug') === '1';
+  }, []);
 
   // Source Image State (up to 1400px max working buffer)
   const [activeSampleId, setActiveSampleId] = useState<string | null>(SAMPLE_SCENES[0].id);
   const [sourceImageData, setSourceImageData] = useState<ImageData | null>(null);
+  const [sourceVersion, setSourceVersion] = useState<number>(0);
   const [outputs, setOutputs] = useState<PipelineOutputs | null>(null);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [isHighResReady, setIsHighResReady] = useState<boolean>(false);
+
+  // WebGL2 Engine instance (with automatic 2D CPU fallback)
+  const webglEngineRef = useRef<WebGLWatercolorEngine | null>(null);
+  const [isWebGL2Supported, setIsWebGL2Supported] = useState<boolean>(true);
+
+  useEffect(() => {
+    try {
+      webglEngineRef.current = new WebGLWatercolorEngine();
+      setIsWebGL2Supported(true);
+    } catch {
+      webglEngineRef.current = null;
+      setIsWebGL2Supported(false);
+    }
+    return () => {
+      webglEngineRef.current?.dispose();
+      webglEngineRef.current = null;
+    };
+  }, []);
+
+  // Spacebar Hold-to-Compare
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.code === 'Space' &&
+        !e.repeat &&
+        !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement)
+      ) {
+        e.preventDefault();
+        setIsHoldingOriginal(true);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        setIsHoldingOriginal(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, []);
 
   // Eyedropper
   const [eyedropperPoint, setEyedropperPoint] = useState<{ x: number; y: number } | null>(null);
@@ -126,9 +206,13 @@ export default function App() {
   // Modals
   const [isCameraOpen, setIsCameraOpen] = useState(false);
   const [isExportOpen, setIsExportOpen] = useState(false);
-  const [isGithubOpen, setIsGithubOpen] = useState(false);
 
-  // Palette gamut model on main thread for instant eyedropper recipe feedback
+  // Palette gamut model
+  const gamutSignature = useMemo(
+    () => activePigments.map((p) => `${p.id}:${p.hex}`).join('|'),
+    [activePigments]
+  );
+
   const gamutModel = useMemo(
     () => buildPaletteGamutModel(activePigments),
     [activePigments]
@@ -139,7 +223,7 @@ export default function App() {
     return solveMixingRecipe(pickedRgb, gamutModel);
   }, [pickedRgb, gamutModel]);
 
-  // Immediate downsampling on mobile/desktop photo ingest (max edge 1400px)
+  // Immediate downsampling + auto style recommendation on photo ingest
   const ingestDrawableAsSource = useCallback((drawable: HTMLImageElement | HTMLCanvasElement) => {
     const rawW = drawable instanceof HTMLImageElement ? drawable.naturalWidth : drawable.width;
     const rawH = drawable instanceof HTMLImageElement ? drawable.naturalHeight : drawable.height;
@@ -158,10 +242,61 @@ export default function App() {
     ctx.drawImage(drawable, 0, 0, w, h);
     const imgData = ctx.getImageData(0, 0, w, h);
 
+    const rec = recommendStylePresetForImage(imgData.data, w, h);
+    setRecommendedStyleId(rec);
     setSourceImageData(imgData);
+    setSourceVersion((v) => v + 1);
     setEyedropperPoint(null);
     setPickedRgb(null);
   }, []);
+
+  // Render mini thumbnails for all 6 subject modes whenever photo or palette changes
+  useEffect(() => {
+    if (!sourceImageData || !webglEngineRef.current) {
+      setPresetThumbnails({});
+      return;
+    }
+
+    const tiny = resizeRgba(
+      sourceImageData.data,
+      sourceImageData.width,
+      sourceImageData.height,
+      128
+    );
+    const canvas = document.createElement('canvas');
+    canvas.width = tiny.width;
+    canvas.height = tiny.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const urls: Partial<Record<StylePresetId, string>> = {};
+    try {
+      for (const preset of STYLE_PRESETS) {
+        const thumbSettings: WatercolorSettings = {
+          ...DEFAULT_SETTINGS,
+          stylePresetId: preset.id,
+          debugPass: 4,
+        };
+        const outBuf = webglEngineRef.current.render(
+          tiny.data,
+          {
+            sourceKey: `thumb-${sourceVersion}`,
+            width: tiny.width,
+            height: tiny.height,
+            brushScaleRatio: 0.72,
+            settings: thumbSettings,
+          },
+          gamutModel,
+          gamutSignature
+        );
+        ctx.putImageData(new ImageData(new Uint8ClampedArray(outBuf), tiny.width, tiny.height), 0, 0);
+        urls[preset.id] = canvas.toDataURL('image/jpeg', 0.82);
+      }
+      setPresetThumbnails(urls);
+    } catch {
+      // ignore thumbnail fallback errors
+    }
+  }, [sourceImageData, sourceVersion, gamutModel, gamutSignature]);
 
   const loadSampleScene = useCallback(
     (scene: SampleScene) => {
@@ -193,7 +328,7 @@ export default function App() {
     [ingestDrawableAsSource]
   );
 
-  // Web Worker setup + 2-Stage Progressive Rendering (560px fast proxy -> 1120px HQ settle)
+  // Web Worker setup + WebGL2-accelerated 2-Stage Progressive Rendering
   const workerRef = useRef<Worker | null>(null);
   const jobIdRef = useRef(0);
   const hqJobIdRef = useRef(0);
@@ -235,32 +370,79 @@ export default function App() {
         hqJobIdRef.current = nextJob;
       }
 
+      // Compute resized + aspect-fitted + pre-adjusted buffer once cleanly
+      const resized = resizeRgba(
+        sourceImageData.data,
+        sourceImageData.width,
+        sourceImageData.height,
+        targetMaxDim
+      );
+      const fitted = fitRgbaToPaperAspect(
+        resized.data,
+        resized.width,
+        resized.height,
+        settings.paperWidthCm,
+        settings.paperHeightCm,
+        settings.aspectFitMode
+      );
+      const adjusted = applyPreAdjustments(
+        fitted.data,
+        settings.preExposure,
+        settings.preContrast,
+        settings.preWarmth
+      );
+
+      let glWatercolor: Uint8ClampedArray | undefined;
+      if (webglEngineRef.current) {
+        try {
+          const metrics = computeSizeMetrics(settings);
+          const srcKey = `${sourceVersion}|${settings.aspectFitMode}|${settings.paperWidthCm}|${settings.paperHeightCm}|${settings.preExposure}|${settings.preContrast}|${settings.preWarmth}`;
+          glWatercolor = webglEngineRef.current.render(
+            adjusted,
+            {
+              sourceKey: srcKey,
+              width: fitted.width,
+              height: fitted.height,
+              brushScaleRatio: metrics.brushScaleRatio,
+              settings,
+            },
+            gamutModel,
+            gamutSignature
+          );
+        } catch {
+          webglEngineRef.current = null;
+          setIsWebGL2Supported(false);
+          glWatercolor = undefined;
+        }
+      }
+
       if (workerRef.current) {
-        const copyBuffer = sourceImageData.data.slice().buffer;
+        const adjCopy = adjusted.slice().buffer;
+        const wcCopy = glWatercolor ? glWatercolor.slice().buffer : undefined;
+        const transferList: Transferable[] = [adjCopy];
+        if (wcCopy) transferList.push(wcCopy);
+
         const msg: WorkerRequest = {
           jobId: nextJob,
-          sourceBuffer: copyBuffer,
-          width: sourceImageData.width,
-          height: sourceImageData.height,
+          sourceBuffer: adjCopy,
+          width: fitted.width,
+          height: fitted.height,
           targetMaxDim,
           settings,
           activePigments,
+          precomputedAdjustedBuffer: adjCopy,
+          precomputedWatercolorBuffer: wcCopy,
         };
-        workerRef.current.postMessage(msg, { transfer: [copyBuffer] });
+        workerRef.current.postMessage(msg, { transfer: transferList });
       } else {
-        // Fallback if Web Worker unavailable
-        const resized = resizeRgba(
-          sourceImageData.data,
-          sourceImageData.width,
-          sourceImageData.height,
-          targetMaxDim
-        );
         const raw = runWatercolorPipelineRaw(
-          resized.data,
-          resized.width,
-          resized.height,
+          adjusted,
+          fitted.width,
+          fitted.height,
           settings,
-          gamutModel
+          gamutModel,
+          adjusted,
+          glWatercolor
         );
         if (nextJob >= jobIdRef.current) {
           setOutputs(hydratePipelineOutputs(raw));
@@ -275,24 +457,51 @@ export default function App() {
     setIsProcessing(true);
     setIsHighResReady(false);
 
-    // Stage 1: Fast interactive proxy (560px)
     const proxyTimer = window.setTimeout(() => {
       dispatchRender(560, false);
     }, 16);
 
-    // Stage 2: Full high-resolution working pass (1120px) after settle
     const hqTimer = window.setTimeout(() => {
       dispatchRender(1120, true);
-    }, 240);
+    }, 220);
 
     return () => {
       window.clearTimeout(proxyTimer);
       window.clearTimeout(hqTimer);
     };
-  }, [sourceImageData, settings, activePigments, gamutModel]);
+  }, [sourceImageData, sourceVersion, settings, activePigments, gamutModel, gamutSignature]);
 
   const handleUpdateSettings = (patch: Partial<WatercolorSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
+  };
+
+  const handleSelectStylePreset = (presetId: StylePresetId) => {
+    const preset = STYLE_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    if (presetId !== settings.stylePresetId) {
+      setPreviousStyleId(settings.stylePresetId);
+    }
+    setSettings((prev) => ({
+      ...prev,
+      stylePresetId: presetId,
+    }));
+  };
+
+  const handleSwapPreviousStyle = () => {
+    if (!previousStyleId || previousStyleId === settings.stylePresetId) return;
+    handleSelectStylePreset(previousStyleId);
+  };
+
+  const handleTogglePinStyle = (presetId: StylePresetId) => {
+    setPinnedStyles((prev) => {
+      if (prev.includes(presetId)) {
+        return prev.filter((id) => id !== presetId);
+      }
+      if (prev.length >= 2) {
+        return [prev[1], presetId];
+      }
+      return [...prev, presetId];
+    });
   };
 
   const handleSelectPreset = (presetId: string) => {
@@ -354,6 +563,9 @@ export default function App() {
         <SizeBrushPanel
           settings={settings}
           sizeMetrics={outputs?.sizeMetrics ?? null}
+          recommendedStyleId={recommendedStyleId}
+          isDebugQuery={isDebugQuery}
+          onSelectStylePreset={handleSelectStylePreset}
           onUpdate={handleUpdateSettings}
         />
       )}
@@ -387,18 +599,64 @@ export default function App() {
           washSteps={outputs?.washSteps ?? []}
           activeStepIndex={activeStepIndex}
           onSelectStep={setActiveStepIndex}
+          stepMaskMode={stepMaskMode}
+          onChangeStepMaskMode={setStepMaskMode}
           onSwitchViewMode={(mode) => {
             setViewMode(mode);
-            setIsMobileSheetOpen(false);
           }}
         />
       )}
     </>
   );
 
+  const viewportProps = {
+    sourceImageData,
+    outputs,
+    isProcessing,
+    isHighResReady,
+    isWebGL2Supported,
+    viewMode,
+    onChangeViewMode: setViewMode,
+    activeStepIndex,
+    onChangeStepIndex: setActiveStepIndex,
+    stepMaskMode,
+    onChangeStepMaskMode: setStepMaskMode,
+    gridMode,
+    onChangeGridMode: setGridMode,
+    cmGridStepCm: settings.cmGridStepCm,
+    onChangeCmGridStep: (step: 1 | 2 | 5) => handleUpdateSettings({ cmGridStepCm: step }),
+    gridDark,
+    onToggleGridColor: () => setGridDark((d) => !d),
+    settings,
+    sizeMetrics: outputs?.sizeMetrics ?? null,
+    activePigmentCount: activePigments.length,
+    eyedropperPoint,
+    onPickColor: (normX: number, normY: number, rgb: [number, number, number]) => {
+      setEyedropperPoint({ x: normX, y: normY });
+      setPickedRgb(rgb);
+      setInspectorTab('palette');
+      if (window.innerWidth < 1024) {
+        setIsMobileSheetOpen(true);
+      }
+    },
+    onOpenCamera: () => setIsCameraOpen(true),
+    onUploadFile: handleUploadFile,
+    onSelectSample: loadSampleScene,
+    activeSampleId,
+    onSelectStylePreset: handleSelectStylePreset,
+    previousStyleId,
+    onSwapPreviousStyle: handleSwapPreviousStyle,
+    recommendedStyleId,
+    pinnedStyles,
+    onTogglePinStyle: handleTogglePinStyle,
+    presetThumbnails,
+    isHoldingOriginal,
+    onSetHoldingOriginal: setIsHoldingOriginal,
+  };
+
   return (
     <div className="min-h-screen bg-[#FAFAFA] text-[#111827] pb-20 lg:pb-8">
-      {/* Strict 3-Zone Top Bar Contract */}
+      {/* Strict 3-Zone Top Bar Contract (Painter-focused only) */}
       <header className="border-b border-zinc-200 bg-white">
         <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-8 px-4 py-3 sm:px-6">
           <a
@@ -421,7 +679,7 @@ export default function App() {
               }}
               className="hover:text-[#111827] transition-colors whitespace-nowrap shrink-0"
             >
-              화지 · 붓터치
+              화풍 · 질감
             </button>
             <button
               type="button"
@@ -436,19 +694,22 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                setViewMode('value');
+                setInspectorTab('guides');
+              }}
+              className="hover:text-[#111827] transition-colors whitespace-nowrap shrink-0"
+            >
+              명암 · 밑그림
+            </button>
+            <button
+              type="button"
+              onClick={() => {
                 setViewMode('steps');
                 setInspectorTab('guides');
               }}
               className="hover:text-[#111827] transition-colors whitespace-nowrap shrink-0"
             >
-              채색 순서
-            </button>
-            <button
-              type="button"
-              onClick={() => setIsGithubOpen(true)}
-              className="hover:text-[#111827] transition-colors whitespace-nowrap shrink-0"
-            >
-              GitHub 배포
+              레이어 가이드
             </button>
           </nav>
 
@@ -465,46 +726,46 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Studio Workspace */}
-      <main id="studio" className="mx-auto max-w-[1440px] px-4 py-4 sm:px-6 sm:py-6">
+      {/* Main Studio Workspace (Desktop & Mobile Default) */}
+      <main
+        id="studio"
+        className={`mx-auto max-w-[1440px] px-4 py-4 sm:px-6 sm:py-6 ${
+          isMobileSheetOpen ? 'hidden lg:block' : 'block'
+        }`}
+      >
+        {isDebugQuery && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs">
+            <span className="font-semibold text-amber-900">
+              개발자 파이프라인 검증 (?debug=1)
+            </span>
+            <div className="flex flex-wrap items-center gap-1">
+              {([
+                [1, 'Pass 1 · 붓결 색면'],
+                [2, 'Pass 2 · 번짐·웻엣지'],
+                [3, 'Pass 3 · 선화·팔레트'],
+                [4, 'Pass 4 · 최종 출력'],
+              ] as const).map(([pass, label]) => (
+                <button
+                  key={pass}
+                  type="button"
+                  onClick={() => handleUpdateSettings({ debugPass: pass })}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    settings.debugPass === pass
+                      ? 'bg-amber-700 text-white'
+                      : 'bg-white text-amber-900 border border-amber-200 hover:bg-amber-100'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
-          {/* Left / Center Primary Canvas Stage */}
           <div className="lg:col-span-7 xl:col-span-8">
-            <CanvasViewport
-              sourceImageData={sourceImageData}
-              outputs={outputs}
-              isProcessing={isProcessing}
-              isHighResReady={isHighResReady}
-              viewMode={viewMode}
-              onChangeViewMode={setViewMode}
-              activeStepIndex={activeStepIndex}
-              onChangeStepIndex={setActiveStepIndex}
-              gridMode={gridMode}
-              onChangeGridMode={setGridMode}
-              cmGridStepCm={settings.cmGridStepCm}
-              onChangeCmGridStep={(step) => handleUpdateSettings({ cmGridStepCm: step })}
-              gridDark={gridDark}
-              onToggleGridColor={() => setGridDark((d) => !d)}
-              settings={settings}
-              sizeMetrics={outputs?.sizeMetrics ?? null}
-              activePigmentCount={activePigments.length}
-              eyedropperPoint={eyedropperPoint}
-              onPickColor={(normX, normY, rgb) => {
-                setEyedropperPoint({ x: normX, y: normY });
-                setPickedRgb(rgb);
-                setInspectorTab('palette');
-                if (window.innerWidth < 1024) {
-                  setIsMobileSheetOpen(true);
-                }
-              }}
-              onOpenCamera={() => setIsCameraOpen(true)}
-              onUploadFile={handleUploadFile}
-              onSelectSample={loadSampleScene}
-              activeSampleId={activeSampleId}
-            />
+            <CanvasViewport {...viewportProps} />
           </div>
 
-          {/* Desktop Side Studio Inspector */}
           <aside className="hidden lg:block lg:col-span-5 xl:col-span-4 rounded-2xl border border-zinc-200 bg-white">
             <div className="grid grid-cols-3 gap-1 border-b border-zinc-200 p-1.5 bg-zinc-50 rounded-t-2xl">
               <button
@@ -516,8 +777,8 @@ export default function App() {
                     : 'text-zinc-600 hover:text-zinc-900'
                 }`}
               >
-                <Brush className="h-3.5 w-3.5 shrink-0" />
-                <span>크기 · 붓터치</span>
+                <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                <span>화풍 · 크기</span>
               </button>
 
               <button
@@ -542,8 +803,8 @@ export default function App() {
                     : 'text-zinc-600 hover:text-zinc-900'
                 }`}
               >
-                <ListOrdered className="h-3.5 w-3.5 shrink-0" />
-                <span>명암 · 순서</span>
+                <Layers className="h-3.5 w-3.5 shrink-0" />
+                <span>명암 · 레이어</span>
               </button>
             </div>
 
@@ -554,37 +815,32 @@ export default function App() {
         </div>
       </main>
 
-      {/* Mobile Collapsible Bottom Sheet Drawer */}
+      {/* Mobile Non-Occluding Split Workspace: Live Canvas Top + Parameter Controls Bottom */}
       {isMobileSheetOpen && (
-        <div className="fixed inset-0 z-40 flex flex-col justify-end lg:hidden">
-          <button
-            type="button"
-            aria-label="도구 패널 닫기"
-            onClick={() => setIsMobileSheetOpen(false)}
-            className="flex-1 bg-black/40 backdrop-blur-[1px]"
-          />
-          <div className="relative flex max-h-[74vh] flex-col rounded-t-3xl border-t border-zinc-200 bg-white pb-16 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-3">
-              <div className="flex items-center gap-2">
-                <span className="h-1.5 w-8 rounded-full bg-zinc-300" />
-                <span className="text-xs font-semibold text-zinc-900">
-                  {inspectorTab === 'size'
-                    ? '화지 크기 · 붓터치 · 보정'
-                    : inspectorTab === 'palette'
-                    ? '내 팔레트 · 조색 가이드'
-                    : '명암 밸류 · 밑그림 · 채색 순서'}
-                </span>
-              </div>
+        <div className="fixed inset-x-0 top-0 bottom-14 z-30 flex flex-col bg-[#FAFAFA] lg:hidden">
+          <div className="shrink-0 border-b border-zinc-200 bg-white px-3 pt-2 pb-2">
+            <CanvasViewport {...viewportProps} compactMobileDock />
+          </div>
+
+          <div className="flex min-h-0 flex-1 flex-col bg-white">
+            <div className="flex shrink-0 items-center justify-between border-b border-zinc-200 px-4 py-2 bg-zinc-50">
+              <span className="text-xs font-semibold text-zinc-900">
+                {inspectorTab === 'size'
+                  ? '화풍 스타일 · 묘사 밀도 · 화지'
+                  : inspectorTab === 'palette'
+                  ? '내 팔레트 · 조색 가이드'
+                  : '명암 밸류 · 밑그림 · 레이어'}
+              </span>
               <button
                 type="button"
                 onClick={() => setIsMobileSheetOpen(false)}
-                className="inline-flex min-h-[36px] items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-zinc-600 hover:bg-zinc-100"
+                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
               >
-                <ChevronDown className="h-4 w-4" />
-                <span>접기</span>
+                <ChevronDown className="h-3.5 w-3.5" />
+                <span>전체 캔버스 보기</span>
               </button>
             </div>
-            <div className="overflow-y-auto p-4">{renderInspectorContent()}</div>
+            <div className="flex-1 overflow-y-auto px-4 py-3">{renderInspectorContent()}</div>
           </div>
         </div>
       )}
@@ -615,8 +871,8 @@ export default function App() {
               : 'text-zinc-600'
           }`}
         >
-          <Brush className="h-5 w-5" />
-          <span className="text-[10px]">크기 · 붓</span>
+          <SlidersHorizontal className="h-5 w-5" />
+          <span className="text-[10px]">화풍 · 크기</span>
         </button>
 
         <button
@@ -641,8 +897,8 @@ export default function App() {
               : 'text-zinc-600'
           }`}
         >
-          <ListOrdered className="h-5 w-5" />
-          <span className="text-[10px]">명암 · 순서</span>
+          <Layers className="h-5 w-5" />
+          <span className="text-[10px]">명암 · 레이어</span>
         </button>
       </nav>
 
@@ -663,11 +919,6 @@ export default function App() {
         outputs={outputs}
         settings={settings}
         gridMode={gridMode}
-      />
-
-      <GithubDeployModal
-        isOpen={isGithubOpen}
-        onClose={() => setIsGithubOpen(false)}
       />
 
       <OfflineIndicator />

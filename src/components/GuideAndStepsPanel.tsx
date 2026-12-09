@@ -1,5 +1,6 @@
 import React from 'react';
-import { Contrast, ListOrdered, Pencil } from 'lucide-react';
+import { Contrast, Info, Layers, Pencil } from 'lucide-react';
+import { STYLE_PRESETS } from '../data/pigments';
 import { StudioViewMode, WashStepGuide, WatercolorSettings } from '../types/studio';
 
 interface GuideAndStepsPanelProps {
@@ -8,6 +9,8 @@ interface GuideAndStepsPanelProps {
   washSteps: WashStepGuide[];
   activeStepIndex: number;
   onSelectStep: (idx: number) => void;
+  stepMaskMode: 'cumulative' | 'isolated';
+  onChangeStepMaskMode: (mode: 'cumulative' | 'isolated') => void;
   onSwitchViewMode: (mode: StudioViewMode) => void;
 }
 
@@ -17,8 +20,13 @@ export const GuideAndStepsPanel: React.FC<GuideAndStepsPanelProps> = ({
   washSteps,
   activeStepIndex,
   onSelectStep,
+  stepMaskMode,
+  onChangeStepMaskMode,
   onSwitchViewMode,
 }) => {
+  const activeStyle =
+    STYLE_PRESETS.find((p) => p.id === settings.stylePresetId) ?? STYLE_PRESETS[0];
+
   return (
     <div className="flex flex-col gap-5">
       {/* Value Map Controls */}
@@ -98,7 +106,7 @@ export const GuideAndStepsPanel: React.FC<GuideAndStepsPanelProps> = ({
             className="studio-slider w-full"
           />
           <span className="text-[11px] text-zinc-400">
-            화지 크기·붓 호수가 커질수록 벽돌·자갈 등 미세 질감 선은 자동으로 생략됩니다.
+            단순화 강도가 높을수록 벽돌·자갈 등 미세 질감 선은 자동으로 생략됩니다.
           </span>
         </label>
 
@@ -120,19 +128,64 @@ export const GuideAndStepsPanel: React.FC<GuideAndStepsPanelProps> = ({
 
       <hr className="border-zinc-200" />
 
-      {/* 4-Stage Step-by-Step Wash Sequence */}
+      {/* Tonal Layer Breakdown & Synchronized Watercolor Technique Guide */}
       <div>
-        <div className="mb-2.5 flex items-center justify-between">
+        <div className="mb-2 flex items-center justify-between">
           <div className="flex items-center gap-1.5 text-sm font-semibold text-zinc-900">
-            <ListOrdered className="h-4 w-4 text-[#1D4ED8]" />
-            <span>단계별 수채화 채색 순서</span>
+            <Layers className="h-4 w-4 text-[#1D4ED8]" />
+            <span>명도 구간별 레이어 & 기법 가이드</span>
           </div>
           <button
             type="button"
             onClick={() => onSwitchViewMode('steps')}
             className="text-xs font-medium text-[#1D4ED8] hover:underline"
           >
-            단계 미리보기
+            레이어 뷰
+          </button>
+        </div>
+
+        {/* Honest Painter Note acknowledging Glazing, Lifting & Negative Painting */}
+        <div className="mb-3 rounded-xl border border-zinc-200 bg-[#F4F5F7] p-3 text-[11px] leading-relaxed text-zinc-600">
+          <div className="mb-1 flex items-center gap-1.5 font-semibold text-zinc-900">
+            <Info className="h-3.5 w-3.5 text-[#1D4ED8] shrink-0" />
+            <span>선택 화풍({activeStyle.label}) 기법 포인트</span>
+          </div>
+          <p className="text-zinc-700">{activeStyle.guideHintKo}</p>
+          <p className="mt-1.5 text-zinc-500">
+            수채화는 마른 뒤 겹쳐 칠하기(Glazing), 젖은 상태에서 닦아내기(Lifting), 주변을 어둡게 눌러 빛을 남기기 등 순서가 유동적입니다. 아래 4구간을 절대 순서가 아닌{' '}
+            <strong className="font-medium text-zinc-700">명도별 색채·위치 참고 레이어</strong>로 활용하세요.
+          </p>
+        </div>
+
+        {/* Toggle Cumulative vs Isolated Zone */}
+        <div className="mb-2.5 grid grid-cols-2 gap-1 rounded-lg bg-zinc-100 p-1">
+          <button
+            type="button"
+            onClick={() => {
+              onChangeStepMaskMode('cumulative');
+              onSwitchViewMode('steps');
+            }}
+            className={`rounded-md py-1.5 text-[11px] font-medium transition-colors ${
+              stepMaskMode === 'cumulative'
+                ? 'bg-white text-[#111827] shadow-xs'
+                : 'text-zinc-600 hover:text-zinc-900'
+            }`}
+          >
+            누적 레이어 (빛→어둠)
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onChangeStepMaskMode('isolated');
+              onSwitchViewMode('steps');
+            }}
+            className={`rounded-md py-1.5 text-[11px] font-medium transition-colors ${
+              stepMaskMode === 'isolated'
+                ? 'bg-white text-[#111827] shadow-xs'
+                : 'text-zinc-600 hover:text-zinc-900'
+            }`}
+          >
+            이 명도 구간만 보기
           </button>
         </div>
 
@@ -186,7 +239,7 @@ export const GuideAndStepsPanel: React.FC<GuideAndStepsPanelProps> = ({
                     {step.swatches.length > 0 && (
                       <div className="mt-2.5 flex flex-col gap-1.5">
                         <span className="text-[11px] font-semibold text-zinc-500">
-                          이 단계에서 쓸 주요 조색
+                          이 명도 구간 주요 색채
                         </span>
                         {step.swatches.map((sw, sIdx) => (
                           <div

@@ -69,9 +69,9 @@ export function deltaELab(lab1: [number, number, number], lab2: [number, number,
 }
 
 /**
- * Perceptual distance tuned for out-of-gamut watercolor substitution:
- * preserves lightness and hue/temperature direction rather than collapsing high-chroma
- * missing primaries into muddy neutral gray-browns.
+ * Perceptual distance tuned for warmth preservation (Section 1.3):
+ * weights Hue Angle (deltaH*) 2x higher than Lightness (deltaL*) and Chroma (deltaC*)
+ * so warm ochre/skin/terracotta regions stay warm instead of drifting into cool/green mixes.
  */
 function watercolorGamutScore(
   targetLab: [number, number, number],
@@ -82,19 +82,21 @@ function watercolorGamutScore(
   const db = targetLab[2] - candLab[2];
   const targetChroma = Math.sqrt(targetLab[1] * targetLab[1] + targetLab[2] * targetLab[2]);
   const candChroma = Math.sqrt(candLab[1] * candLab[1] + candLab[2] * candLab[2]);
+  const dc = targetChroma - candChroma;
 
-  let huePenalty = 0;
-  if (targetChroma > 18 && candChroma > 8) {
-    // Dot product of chroma unit vectors to reward matching hue temperature direction
+  // Cylindrical CIELAB Hue difference squared: dH^2 = da^2 + db^2 - dC^2
+  const dhSq = Math.max(0, da * da + db * db - dc * dc);
+
+  let hueAnglePenalty = dhSq * 4.0; // 2x linear weight => 4x squared weight vs L/C
+  if (targetChroma > 14 && candChroma > 6) {
     const cosTheta =
       (targetLab[1] * candLab[1] + targetLab[2] * candLab[2]) / (targetChroma * candChroma);
-    huePenalty = (1 - cosTheta) * 420;
-  } else if (targetChroma > 24 && candChroma <= 8) {
-    // Penalize muddy gray collapse when target is vivid
-    huePenalty = 360;
+    hueAnglePenalty += (1 - cosTheta) * 650;
+  } else if (targetChroma > 18 && candChroma <= 6) {
+    hueAnglePenalty += 480;
   }
 
-  return dl * dl * 1.15 + da * da + db * db + huePenalty;
+  return dl * dl + dc * dc + hueAnglePenalty;
 }
 
 export function mixPigmentsSubtractive(

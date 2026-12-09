@@ -1,11 +1,34 @@
 import React from 'react';
-import { ArrowLeftRight, Brush, Crop, Ruler, SlidersHorizontal, Sun } from 'lucide-react';
-import { BRUSH_PRESETS, PAPER_SIZE_PRESETS } from '../data/pigments';
-import { PaperAspectFitMode, SizeMetrics, WatercolorSettings } from '../types/studio';
+import {
+  ArrowLeftRight,
+  Bug,
+  ChevronDown,
+  Crop,
+  Layers,
+  Ruler,
+  SlidersHorizontal,
+  Sparkles,
+  Sun,
+} from 'lucide-react';
+import {
+  MODE_SHADER_CONFIGS,
+  PAPER_SIZE_PRESETS,
+  SIMPLIFICATION_PRESETS,
+} from '../data/pigments';
+import {
+  PaperAspectFitMode,
+  SimplificationPresetId,
+  SizeMetrics,
+  StylePresetId,
+  WatercolorSettings,
+} from '../types/studio';
 
 interface SizeBrushPanelProps {
   settings: WatercolorSettings;
   sizeMetrics: SizeMetrics | null;
+  recommendedStyleId: StylePresetId | null;
+  isDebugQuery?: boolean;
+  onSelectStylePreset: (id: StylePresetId) => void;
   onUpdate: (patch: Partial<WatercolorSettings>) => void;
 }
 
@@ -15,11 +38,24 @@ const ASPECT_MODES: Array<{ id: PaperAspectFitMode; label: string }> = [
   { id: 'fit', label: '화지 맞춤(여백)' },
 ];
 
+const DEBUG_PASS_OPTIONS: Array<{ pass: 1 | 2 | 3 | 4; label: string; desc: string }> = [
+  { pass: 1, label: 'Pass 1', desc: '붓결 색면' },
+  { pass: 2, label: 'Pass 2', desc: '번짐 · 웻엣지' },
+  { pass: 3, label: 'Pass 3', desc: '선화 · 팔레트' },
+  { pass: 4, label: 'Pass 4', desc: '최종 종이질감' },
+];
+
 export const SizeBrushPanel: React.FC<SizeBrushPanelProps> = ({
   settings,
   sizeMetrics,
+  recommendedStyleId,
+  isDebugQuery = false,
+  onSelectStylePreset,
   onUpdate,
 }) => {
+  const activeStyle =
+    MODE_SHADER_CONFIGS.find((p) => p.id === settings.stylePresetId) ?? MODE_SHADER_CONFIGS[0];
+
   const handleSelectPaper = (id: string) => {
     const preset = PAPER_SIZE_PRESETS.find((p) => p.id === id);
     if (!preset) return;
@@ -30,12 +66,12 @@ export const SizeBrushPanel: React.FC<SizeBrushPanelProps> = ({
     });
   };
 
-  const handleSelectBrush = (id: string) => {
-    const preset = BRUSH_PRESETS.find((b) => b.id === id);
+  const handleSelectSimplification = (id: SimplificationPresetId) => {
+    const preset = SIMPLIFICATION_PRESETS.find((s) => s.id === id);
     if (!preset) return;
     onUpdate({
-      brushPresetId: preset.id,
-      brushTipMm: preset.tipWidthMm,
+      simplificationPresetId: preset.id,
+      simplificationScale: preset.abstractionLevel,
     });
   };
 
@@ -49,12 +85,171 @@ export const SizeBrushPanel: React.FC<SizeBrushPanelProps> = ({
 
   return (
     <div className="flex flex-col gap-5">
-      {/* Paper Size Section */}
+      {/* 1. 6 Subject-Adaptive Watercolor Modes + 3 Core Intuitive Sliders */}
+      <div className="flex flex-col gap-3.5">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-1.5 text-sm font-semibold text-zinc-900">
+            <Sparkles className="h-4 w-4 text-[#1D4ED8]" />
+            <span>피사체별 수채화 모드 (6종)</span>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              onUpdate({
+                detailOffset: 0,
+                brushOffset: 0,
+                wetnessSpread: 50,
+                washTransparency: 24,
+                wetEdgeIntensity: 55,
+                paperGrain: 45,
+                inkLineStrength: 65,
+                paletteRemapStrength: 58,
+                debugPass: 4,
+              })
+            }
+            className="text-[11px] font-medium text-[#1D4ED8] hover:underline"
+          >
+            기본 수치 복원
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-1.5">
+          {MODE_SHADER_CONFIGS.map((preset) => {
+            const active = settings.stylePresetId === preset.id;
+            const isRec = recommendedStyleId === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() => onSelectStylePreset(preset.id)}
+                className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition-colors ${
+                  active
+                    ? 'border-[#1D4ED8] bg-[#1D4ED8]/6 text-[#111827]'
+                    : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
+                }`}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className={`text-xs font-semibold ${
+                        active ? 'text-[#1D4ED8]' : 'text-zinc-900'
+                      }`}
+                    >
+                      {preset.label}
+                    </span>
+                    {isRec && (
+                      <span className="text-[10px] font-medium text-[#1D4ED8]">· 사진 추천</span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 truncate text-[11px] text-zinc-500">{preset.subtitle}</p>
+                </div>
+                <span className="text-[10px] text-zinc-400 whitespace-nowrap shrink-0">
+                  {preset.recommendTag}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Core 3 Sliders Always Visible */}
+        <div className="flex flex-col gap-3 pt-1">
+          <SliderRow
+            label="화풍 강도 · 붓터치 크기"
+            valueLabel={
+              sizeMetrics
+                ? `${sizeMetrics.brushScaleRatio.toFixed(2)}× (${settings.brushOffset > 0 ? '+' : ''}${settings.brushOffset})`
+                : `${settings.brushOffset > 0 ? '+' : ''}${settings.brushOffset}`
+            }
+            min={-50}
+            max={50}
+            value={settings.brushOffset}
+            onChange={(v) => onUpdate({ brushOffset: v })}
+            hint="오른쪽으로 올릴수록 넓은 붓결로 큰 색면이 시원하게 정리됩니다."
+          />
+
+          <SliderRow
+            label="물 번짐 정도 (Wetness)"
+            valueLabel={`${settings.wetnessSpread}%`}
+            min={0}
+            max={100}
+            value={settings.wetnessSpread}
+            onChange={(v) => onUpdate({ wetnessSpread: v })}
+            hint="높을수록 색면 경계가 물결처럼 자연스럽게 번집니다."
+          />
+
+          <SliderRow
+            label="팔레트 반영도 (색온도 균형)"
+            valueLabel={`${settings.paletteRemapStrength}%`}
+            min={0}
+            max={100}
+            value={settings.paletteRemapStrength}
+            onChange={(v) => onUpdate({ paletteRemapStrength: v })}
+            hint="0%는 사진 본연의 색감을 유지하고, 높일수록 보유 팔레트 물감 색채로 맞춥니다."
+          />
+        </div>
+      </div>
+
+      <hr className="border-zinc-200" />
+
+      {/* 2. Painter Simplification Level */}
+      <div>
+        <div className="mb-2 flex items-center justify-between">
+          <div className="flex items-center gap-1.5 text-sm font-semibold text-zinc-900">
+            <Layers className="h-4 w-4 text-[#1D4ED8]" />
+            <span>묘사 밀도 & 단순화</span>
+          </div>
+          <span className="text-[11px] text-zinc-500">화지 크기 자동 연동</span>
+        </div>
+
+        <div className="grid grid-cols-2 gap-1.5">
+          {SIMPLIFICATION_PRESETS.map((item) => {
+            const active = settings.simplificationPresetId === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleSelectSimplification(item.id)}
+                className={`flex flex-col items-start rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                  active
+                    ? 'border-[#1D4ED8] bg-[#1D4ED8]/6 text-[#1D4ED8]'
+                    : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
+                }`}
+              >
+                <div className="flex w-full items-center justify-between gap-1">
+                  <span className="text-xs font-semibold">{item.name}</span>
+                  <span className="text-[10px] text-zinc-500">{item.badgeLabel}</span>
+                </div>
+                <span className="mt-0.5 line-clamp-1 text-[10px] text-zinc-500">
+                  {item.description}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {sizeMetrics && (
+          <div className="mt-2.5 rounded-xl border border-zinc-200 bg-[#F4F5F7] p-3">
+            <p className="text-xs font-semibold text-zinc-900">
+              {sizeMetrics.simplificationLabelKo}
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-zinc-600">
+              {sizeMetrics.recommendationKo}
+            </p>
+            <p className="mt-1.5 text-[11px] leading-relaxed text-zinc-500">
+              {sizeMetrics.multiBrushNoteKo}
+            </p>
+          </div>
+        )}
+      </div>
+
+      <hr className="border-zinc-200" />
+
+      {/* 3. Paper Size & Aspect Ratio */}
       <div>
         <div className="mb-2.5 flex items-center justify-between">
           <div className="flex items-center gap-1.5 text-sm font-semibold text-zinc-900">
             <Ruler className="h-4 w-4 text-[#1D4ED8]" />
-            <span>그릴 그림 사이즈 (종이 규격)</span>
+            <span>그릴 화지 규격 (종이 크기)</span>
           </div>
           <button
             type="button"
@@ -126,7 +321,6 @@ export const SizeBrushPanel: React.FC<SizeBrushPanelProps> = ({
           </label>
         </div>
 
-        {/* Aspect Ratio Framing Mode */}
         <div className="mt-3">
           <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-zinc-700">
             <Crop className="h-3.5 w-3.5 text-zinc-500" />
@@ -156,177 +350,148 @@ export const SizeBrushPanel: React.FC<SizeBrushPanelProps> = ({
 
       <hr className="border-zinc-200" />
 
-      {/* Brush Size Section */}
-      <div>
-        <div className="mb-2.5 flex items-center gap-1.5 text-sm font-semibold text-zinc-900">
-          <Brush className="h-4 w-4 text-[#1D4ED8]" />
-          <span>주력 붓 크기 선택</span>
-        </div>
+      {/* 4. Progressive Disclosure: Fine Texture, Pre-Adjustment & 4-Pass Debug Inspector */}
+      <details open={isDebugQuery} className="group rounded-xl border border-zinc-200 bg-white">
+        <summary className="flex cursor-pointer list-none items-center justify-between px-3.5 py-2.5 text-xs font-semibold text-zinc-800 hover:bg-zinc-50">
+          <span className="flex items-center gap-1.5">
+            <SlidersHorizontal className="h-3.5 w-3.5 text-[#1D4ED8]" />
+            <span>고급 조절 (종이 질감 · 사진 보정 · 단계 검증)</span>
+          </span>
+          <ChevronDown className="h-4 w-4 text-zinc-400 transition-transform group-open:rotate-180" />
+        </summary>
 
-        <div className="grid grid-cols-2 gap-1.5">
-          {BRUSH_PRESETS.map((brush) => {
-            const active = settings.brushPresetId === brush.id;
-            return (
+        <div className="flex flex-col gap-3.5 border-t border-zinc-200 px-3.5 py-3.5">
+          <SliderRow
+            label="세부 윤곽 보존 ↔ 큰 면 정리"
+            valueLabel={`${settings.detailOffset > 0 ? '+' : ''}${settings.detailOffset}`}
+            min={-50}
+            max={50}
+            value={settings.detailOffset}
+            onChange={(v) => onUpdate({ detailOffset: v })}
+          />
+
+          <SliderRow
+            label="수채화지 요철 (Paper Tooth)"
+            valueLabel={`${settings.paperGrain}%`}
+            min={0}
+            max={100}
+            value={settings.paperGrain}
+            onChange={(v) => onUpdate({ paperGrain: v })}
+          />
+
+          <SliderRow
+            label="물 희석 투명도 (Paper Lift)"
+            valueLabel={`${settings.washTransparency}%`}
+            min={0}
+            max={75}
+            value={settings.washTransparency}
+            onChange={(v) => onUpdate({ washTransparency: v })}
+          />
+
+          <SliderRow
+            label="물감 경계 응집 (Wet-Edge)"
+            valueLabel={`${settings.wetEdgeIntensity}%`}
+            min={0}
+            max={100}
+            value={settings.wetEdgeIntensity}
+            onChange={(v) => onUpdate({ wetEdgeIntensity: v })}
+          />
+
+          {activeStyle.inkLineStrength > 0 && (
+            <SliderRow
+              label="잉크 / 밑그림 선 강도 (DoG)"
+              valueLabel={`${settings.inkLineStrength}%`}
+              min={0}
+              max={100}
+              value={settings.inkLineStrength}
+              onChange={(v) => onUpdate({ inkLineStrength: v })}
+            />
+          )}
+
+          <div className="border-t border-zinc-100 pt-3">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800">
+                <Sun className="h-3.5 w-3.5 text-[#1D4ED8]" />
+                <span>변환 전 사진 보정</span>
+              </span>
               <button
-                key={brush.id}
                 type="button"
-                onClick={() => handleSelectBrush(brush.id)}
-                className={`flex flex-col items-start rounded-lg border px-2.5 py-2 text-left transition-colors ${
-                  active
-                    ? 'border-[#1D4ED8] bg-[#1D4ED8]/6 text-[#1D4ED8]'
-                    : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
-                }`}
+                onClick={() => onUpdate({ preExposure: 0, preContrast: 0, preWarmth: 0 })}
+                className="text-[11px] font-medium text-[#1D4ED8] hover:underline"
               >
-                <div className="flex w-full items-center justify-between">
-                  <span className="text-xs font-semibold">{brush.name}</span>
-                  <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
-                    {brush.sizeLabel}
-                  </span>
-                </div>
-                <span className="mt-0.5 text-[11px] text-zinc-500 line-clamp-1">
-                  {brush.description}
-                </span>
+                보정 초기화
               </button>
-            );
-          })}
-        </div>
-
-        {sizeMetrics && (
-          <div className="mt-3 rounded-xl border border-zinc-200 bg-[#F4F5F7] p-3">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-zinc-900">
-                {sizeMetrics.simplificationLabelKo}
-              </span>
-              <span className="font-mono text-[11px] text-zinc-600 tabular-nums">
-                화지 대비 붓 폭 {sizeMetrics.strokeToPaperPercent}%
-              </span>
             </div>
-            <p className="mt-1 text-xs leading-relaxed text-zinc-600">
-              {sizeMetrics.recommendationKo}
-            </p>
-          </div>
-        )}
-      </div>
 
-      <hr className="border-zinc-200" />
+            <div className="flex flex-col gap-3">
+              <SliderRow
+                label="노출 (밝기)"
+                valueLabel={`${settings.preExposure > 0 ? '+' : ''}${settings.preExposure}`}
+                min={-40}
+                max={40}
+                value={settings.preExposure}
+                onChange={(v) => onUpdate({ preExposure: v })}
+              />
 
-      {/* Pre-Adjustment Controls */}
-      <div className="flex flex-col gap-3">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5 text-sm font-semibold text-zinc-900">
-            <Sun className="h-4 w-4 text-[#1D4ED8]" />
-            <span>변환 전 사진 보정</span>
+              <SliderRow
+                label="명암 대비"
+                valueLabel={`${settings.preContrast > 0 ? '+' : ''}${settings.preContrast}`}
+                min={-40}
+                max={40}
+                value={settings.preContrast}
+                onChange={(v) => onUpdate({ preContrast: v })}
+              />
+
+              <SliderRow
+                label="색온도 (차갑게 ↔ 따뜻하게)"
+                valueLabel={`${settings.preWarmth > 0 ? '+' : ''}${settings.preWarmth}`}
+                min={-40}
+                max={40}
+                value={settings.preWarmth}
+                onChange={(v) => onUpdate({ preWarmth: v })}
+              />
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={() => onUpdate({ preExposure: 0, preContrast: 0, preWarmth: 0 })}
-            className="text-[11px] font-medium text-[#1D4ED8] hover:underline"
-          >
-            보정 초기화
-          </button>
+
+          <div className="border-t border-zinc-100 pt-3">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800">
+                <Bug className="h-3.5 w-3.5 text-[#1D4ED8]" />
+                <span>4-Pass 파이프라인 단계 검증</span>
+              </span>
+              {settings.debugPass < 4 && (
+                <button
+                  type="button"
+                  onClick={() => onUpdate({ debugPass: 4 })}
+                  className="text-[11px] font-medium text-amber-700 hover:underline"
+                >
+                  최종(Pass 4) 복귀
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {DEBUG_PASS_OPTIONS.map((item) => {
+                const active = settings.debugPass === item.pass;
+                return (
+                  <button
+                    key={item.pass}
+                    type="button"
+                    onClick={() => onUpdate({ debugPass: item.pass })}
+                    className={`flex flex-col items-start rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                      active
+                        ? 'border-[#1D4ED8] bg-[#1D4ED8]/6 text-[#1D4ED8]'
+                        : 'border-zinc-200 bg-zinc-50 text-zinc-700 hover:bg-zinc-100'
+                    }`}
+                  >
+                    <span className="font-mono text-[11px] font-semibold">{item.label}</span>
+                    <span className="text-[10px] text-zinc-500">{item.desc}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
-
-        <SliderRow
-          label="노출 (밝기)"
-          valueLabel={`${settings.preExposure > 0 ? '+' : ''}${settings.preExposure}`}
-          min={-40}
-          max={40}
-          value={settings.preExposure}
-          onChange={(v) => onUpdate({ preExposure: v })}
-        />
-
-        <SliderRow
-          label="명암 대비"
-          valueLabel={`${settings.preContrast > 0 ? '+' : ''}${settings.preContrast}`}
-          min={-40}
-          max={40}
-          value={settings.preContrast}
-          onChange={(v) => onUpdate({ preContrast: v })}
-        />
-
-        <SliderRow
-          label="색온도 (차갑게 ↔ 따뜻하게)"
-          valueLabel={`${settings.preWarmth > 0 ? '+' : ''}${settings.preWarmth}`}
-          min={-40}
-          max={40}
-          value={settings.preWarmth}
-          onChange={(v) => onUpdate({ preWarmth: v })}
-        />
-      </div>
-
-      <hr className="border-zinc-200" />
-
-      {/* Fine Sliders */}
-      <div className="flex flex-col gap-3.5">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5 text-sm font-semibold text-zinc-900">
-            <SlidersHorizontal className="h-4 w-4 text-[#1D4ED8]" />
-            <span>붓터치 및 수채 질감 조절</span>
-          </div>
-          <button
-            type="button"
-            onClick={() =>
-              onUpdate({
-                detailOffset: 0,
-                brushOffset: 0,
-                washTransparency: 28,
-                wetEdgeIntensity: 55,
-                paperGrain: 45,
-              })
-            }
-            className="text-[11px] font-medium text-[#1D4ED8] hover:underline"
-          >
-            자동 기준 초기화
-          </button>
-        </div>
-
-        <SliderRow
-          label="디테일 보존도"
-          valueLabel={`${settings.detailOffset > 0 ? '+' : ''}${settings.detailOffset}`}
-          min={-50}
-          max={50}
-          value={settings.detailOffset}
-          onChange={(v) => onUpdate({ detailOffset: v })}
-          hint="낮을수록 작은 사물을 과감히 생략하고 높일수록 세밀한 선을 살립니다."
-        />
-
-        <SliderRow
-          label="붓터치 크기 보정"
-          valueLabel={`${settings.brushOffset > 0 ? '+' : ''}${settings.brushOffset}`}
-          min={-50}
-          max={50}
-          value={settings.brushOffset}
-          onChange={(v) => onUpdate({ brushOffset: v })}
-          hint="종이 크기 기반 자동 계산값에 더해 터치 덩어리 크기를 조절합니다."
-        />
-
-        <SliderRow
-          label="물 희석 투명도 (Paper Lift)"
-          valueLabel={`${settings.washTransparency}%`}
-          min={0}
-          max={75}
-          value={settings.washTransparency}
-          onChange={(v) => onUpdate({ washTransparency: v })}
-        />
-
-        <SliderRow
-          label="물감 경계 응집 (Wet-Edge)"
-          valueLabel={`${settings.wetEdgeIntensity}%`}
-          min={0}
-          max={100}
-          value={settings.wetEdgeIntensity}
-          onChange={(v) => onUpdate({ wetEdgeIntensity: v })}
-        />
-
-        <SliderRow
-          label="수채화지 질감 & 과립화"
-          valueLabel={`${settings.paperGrain}%`}
-          min={0}
-          max={100}
-          value={settings.paperGrain}
-          onChange={(v) => onUpdate({ paperGrain: v })}
-        />
-      </div>
+      </details>
     </div>
   );
 };

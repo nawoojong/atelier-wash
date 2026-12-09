@@ -216,7 +216,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     ctx.fillStyle = '#52525B';
     ctx.font = '14px sans-serif';
     ctx.fillText(
-      `화지 규격: ${settings.paperWidthCm.toFixed(1)} × ${settings.paperHeightCm.toFixed(1)} cm · 주력 붓: ${settings.brushTipMm}mm · ${outputs.sizeMetrics.simplificationLabelKo}`,
+      `화지 규격: ${settings.paperWidthCm.toFixed(1)} × ${settings.paperHeightCm.toFixed(1)} cm · ${outputs.sizeMetrics.simplificationLabelKo}`,
       pad,
       pad + 50
     );

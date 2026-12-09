@@ -1,4 +1,11 @@
-import { BrushPreset, PalettePreset, PaperSizePreset, Pigment, SampleScene } from '../types/studio';
+import {
+  ModeShaderConfig,
+  PalettePreset,
+  PaperSizePreset,
+  Pigment,
+  SampleScene,
+  SimplificationPreset,
+} from '../types/studio';
 import sampleBotanicalImg from '../assets/images/sample_botanical_still_life_1796745160956.jpg';
 import sampleCoastalImg from '../assets/images/sample_coastal_harbor_1796745163376.jpg';
 import sampleUrbanImg from '../assets/images/sample_urban_alley_1796745162351.jpg';
@@ -137,36 +144,155 @@ export const PAPER_SIZE_PRESETS: PaperSizePreset[] = [
   { id: 'square-20', name: '정방형 20×20', category: '특수', widthCm: 20.0, heightCm: 20.0 },
 ];
 
-export const BRUSH_PRESETS: BrushPreset[] = [
+export const SIMPLIFICATION_PRESETS: SimplificationPreset[] = [
   {
     id: 'fine',
-    name: '세필 2호',
-    sizeLabel: '2.5mm',
-    tipWidthMm: 2.5,
-    description: '건축 선, 나뭇가지, 인물 눈코입 등 섬세한 묘사용',
+    name: '세밀 묘사',
+    badgeLabel: '정밀 표현',
+    abstractionLevel: 1,
+    description: '창틀·나뭇가지 등 작은 형태까지 살려 정밀하게 참고합니다.',
   },
   {
-    id: 'medium',
-    name: '둥근붓 6호',
-    sizeLabel: '6.5mm',
-    tipWidthMm: 6.5,
-    description: '가장 범용적인 중형 라운드 브러시 — 면과 선 동시 표현',
+    id: 'balanced',
+    name: '균형 표현',
+    badgeLabel: '표준 수채화',
+    abstractionLevel: 2,
+    description: '사진의 잡다한 질감을 정리하고 핵심 형태와 색면 균형을 잡습니다.',
   },
   {
-    id: 'wash',
-    name: '둥근붓 12호 / 평붓',
-    sizeLabel: '14mm',
-    tipWidthMm: 14.0,
-    description: '큼직한 1차 워시와 과감한 색면 단순화에 적합',
+    id: 'broad',
+    name: '대범한 단순화',
+    badgeLabel: '색면 위주',
+    abstractionLevel: 3,
+    description: '잔묘사를 생략하고 큰 빛·그림자 덩어리 중심으로 단순화합니다.',
   },
   {
-    id: 'hake',
-    name: '배경 빽붓 30호',
-    sizeLabel: '30mm',
-    tipWidthMm: 30.0,
-    description: '세부 묘사를 버리고 대범한 빛과 어둠의 덩어리만 남김',
+    id: 'impressionist',
+    name: '인상주의 워시',
+    badgeLabel: '초단순 블로킹',
+    abstractionLevel: 4,
+    description: '넓은 색면과 분위기만 남겨 빠른 야외 스케치나 밑색 구상에 적합합니다.',
   },
 ];
+
+export const MODE_SHADER_CONFIGS: ModeShaderConfig[] = [
+  {
+    id: 'standard',
+    label: '표준 수채화',
+    subtitle: '깨끗한 색면과 은은한 물얼룩이 조화로운 기본 화풍',
+    recommendTag: '범용 / 표준',
+    guideHintKo:
+      '맑은 물로 밝은 면을 먼저 정리한 뒤, 마른 화면 위에 중간 톤 색면과 어두운 포인트를 자연스럽게 쌓아 보세요.',
+    smoothRadiusPx: 5.0,
+    edgeThreshold: 0.14,
+    anisotropyStrength: 0.45,
+    warpDisplacementPx: 1.5,
+    warpNoiseScale: 45.0,
+    wetEdgeStrength: 0.22,
+    inkLineStrength: 0.12,
+    saturationBoost: 1.05,
+    contrastBoost: 1.02,
+    highlightClip: 0.95,
+    paperStrength: 0.16,
+  },
+  {
+    id: 'landscape',
+    label: '풍경 · 하늘',
+    subtitle: '넓게 번지는 Wet-on-Wet 워시와 대기 원근감 강조',
+    recommendTag: '풍경 / 하늘',
+    guideHintKo:
+      '하늘과 원경 종이에 맑은 물을 먼저 칠해 젖은 상태(Wet-on-Wet)로 번지게 두고, 근경만 마른 뒤 또렷하게 묘사하세요.',
+    smoothRadiusPx: 8.0,
+    edgeThreshold: 0.08,
+    anisotropyStrength: 0.30,
+    warpDisplacementPx: 4.2,
+    warpNoiseScale: 85.0,
+    wetEdgeStrength: 0.28,
+    inkLineStrength: 0.0,
+    saturationBoost: 1.02,
+    contrastBoost: 1.0,
+    highlightClip: 0.94,
+    paperStrength: 0.18,
+  },
+  {
+    id: 'portrait',
+    label: '인물',
+    subtitle: '피부 톤을 맑고 부드럽게 유지하며 이목구비를 또렷하게 보존',
+    recommendTag: '인물',
+    guideHintKo:
+      '피부 톤은 물기를 적당히 조절해 얼룩을 피하고, 눈·입술 등 어두운 악센트는 종이가 완전히 마른 뒤 얹으세요.',
+    smoothRadiusPx: 4.5,
+    edgeThreshold: 0.24,
+    anisotropyStrength: 0.40,
+    warpDisplacementPx: 0.6,
+    warpNoiseScale: 30.0,
+    wetEdgeStrength: 0.06,
+    inkLineStrength: 0.08,
+    saturationBoost: 1.0,
+    contrastBoost: 1.0,
+    highlightClip: 0.96,
+    paperStrength: 0.12,
+  },
+  {
+    id: 'botanical',
+    label: '꽃 · 식물',
+    subtitle: '잎맥 방향성 붓결을 살린 투명 글레이징 & 선명한 화사함',
+    recommendTag: '꽃 / 식물',
+    guideHintKo:
+      '꽃잎의 가장 밝은 하이라이트는 종이 흰색으로 남기고, 잎맥 방향을 따라 붓끝을 세워 터치하세요.',
+    smoothRadiusPx: 3.5,
+    edgeThreshold: 0.20,
+    anisotropyStrength: 0.65,
+    warpDisplacementPx: 2.0,
+    warpNoiseScale: 35.0,
+    wetEdgeStrength: 0.25,
+    inkLineStrength: 0.22,
+    saturationBoost: 1.15,
+    contrastBoost: 1.04,
+    highlightClip: 0.92,
+    paperStrength: 0.16,
+  },
+  {
+    id: 'food',
+    label: '음식 · 정물',
+    subtitle: '윤기 있는 하이라이트 보존과 풍부하고 먹음직스러운 색감',
+    recommendTag: '음식 / 정물',
+    guideHintKo:
+      '음식의 윤기와 반사광(하이라이트) 영역을 칠하지 않고 남겨야 신선하고 먹음직스러운 질감이 살아납니다.',
+    smoothRadiusPx: 2.5,
+    edgeThreshold: 0.28,
+    anisotropyStrength: 0.25,
+    warpDisplacementPx: 0.5,
+    warpNoiseScale: 25.0,
+    wetEdgeStrength: 0.14,
+    inkLineStrength: 0.0,
+    saturationBoost: 1.18,
+    contrastBoost: 1.10,
+    highlightClip: 0.90,
+    paperStrength: 0.14,
+  },
+  {
+    id: 'urban',
+    label: '어반 잉크 & 워시',
+    subtitle: '경쾌한 펜/세피아 윤곽선과 담채 색면의 조화',
+    recommendTag: '건축 / 어반',
+    guideHintKo:
+      '방수 펜이나 연필로 주요 건축 구조선을 먼저 잡은 뒤, 선 밖으로 살짝 넘치듯 가볍게 담채를 올리세요.',
+    smoothRadiusPx: 7.0,
+    edgeThreshold: 0.15,
+    anisotropyStrength: 0.50,
+    warpDisplacementPx: 2.5,
+    warpNoiseScale: 55.0,
+    wetEdgeStrength: 0.38,
+    inkLineStrength: 0.72,
+    saturationBoost: 0.92,
+    contrastBoost: 1.05,
+    highlightClip: 0.93,
+    paperStrength: 0.18,
+  },
+];
+
+export const STYLE_PRESETS = MODE_SHADER_CONFIGS;
 
 export const SAMPLE_SCENES: SampleScene[] = [
   {

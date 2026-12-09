@@ -29,12 +29,43 @@ export interface PaperSizePreset {
   heightCm: number;
 }
 
-export interface BrushPreset {
-  id: string;
+export type SimplificationPresetId = 'fine' | 'balanced' | 'broad' | 'impressionist';
+
+export interface SimplificationPreset {
+  id: SimplificationPresetId;
   name: string;
-  sizeLabel: string;
-  tipWidthMm: number;
+  badgeLabel: string;
+  abstractionLevel: number; // 1 (fine) .. 4 (bold simplification)
   description: string;
+}
+
+export type WatercolorModeId =
+  | 'standard'
+  | 'landscape'
+  | 'portrait'
+  | 'botanical'
+  | 'food'
+  | 'urban';
+
+export type StylePresetId = WatercolorModeId;
+
+export interface ModeShaderConfig {
+  id: WatercolorModeId;
+  label: string;
+  subtitle: string;
+  recommendTag: string;
+  guideHintKo: string;
+  smoothRadiusPx: number;
+  edgeThreshold: number;
+  anisotropyStrength: number;
+  warpDisplacementPx: number;
+  warpNoiseScale: number;
+  wetEdgeStrength: number;
+  inkLineStrength: number;
+  saturationBoost: number;
+  contrastBoost: number;
+  highlightClip: number;
+  paperStrength: number;
 }
 
 export type StudioViewMode = 'watercolor' | 'compare' | 'value' | 'sketch' | 'steps';
@@ -55,29 +86,29 @@ export type PaperWetnessGuide =
   | '반건조~마른 종이';
 
 export interface WatercolorSettings {
+  stylePresetId: WatercolorModeId;
   paperPresetId: string;
   paperWidthCm: number;
   paperHeightCm: number;
   aspectFitMode: PaperAspectFitMode;
   cmGridStepCm: 1 | 2 | 5;
-  brushPresetId: string;
-  brushTipMm: number;
+  simplificationPresetId: SimplificationPresetId;
+  simplificationScale: number;
   /** Pre-adjustment controls before watercolor conversion */
   preExposure: number; // -40 to +40
   preContrast: number; // -40 to +40
   preWarmth: number; // -40 to +40
-  /** Manual override/nudge for detail simplification (-50 to +50, 0 = auto from paper & brush) */
-  detailOffset: number;
-  /** Manual override/nudge for brush stroke abstraction (-50 to +50, 0 = auto from paper & brush) */
-  brushOffset: number;
-  /** Watercolor wash dilution / paper transparency (0 to 100) */
-  washTransparency: number;
-  /** Wet-edge pooling intensity (0 to 100) */
-  wetEdgeIntensity: number;
-  /** Cold-press paper grain & pigment granulation intensity (0 to 100) */
-  paperGrain: number;
-  /** Palette color remapping strength (0 to 100) */
-  paletteRemapStrength: number;
+  /** Core user controls */
+  detailOffset: number; // -50 to +50
+  brushOffset: number; // -50 to +50
+  wetnessSpread: number; // 0 to 100
+  washTransparency: number; // 0 to 75
+  wetEdgeIntensity: number; // 0 to 100
+  paperGrain: number; // 0 to 100
+  inkLineStrength: number; // 0 to 100
+  paletteRemapStrength: number; // 0 to 100 (default 55 balanced warmth + palette)
+  /** Debug Pass Inspector (1..4, 4 = final output) */
+  debugPass: 1 | 2 | 3 | 4;
   /** Value map quantization steps */
   valueSteps: 3 | 5 | 7;
   /** Sketch underdrawing line sensitivity (0 to 100) */
@@ -89,9 +120,10 @@ export interface WatercolorSettings {
 export interface SizeMetrics {
   effectiveBrushRadius: number;
   effectiveDetailPreserve: number;
-  strokeToPaperPercent: number;
+  brushScaleRatio: number;
   simplificationLabelKo: string;
   recommendationKo: string;
+  multiBrushNoteKo: string;
 }
 
 export interface MixingIngredient {

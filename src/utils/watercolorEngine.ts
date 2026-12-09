@@ -1,3 +1,4 @@
+import { MODE_SHADER_CONFIGS } from '../data/pigments';
 import {
   MixingRecipe,
   PaperAspectFitMode,
@@ -13,20 +14,25 @@ import {
 } from './colorScience';
 
 export function computeSizeMetrics(settings: WatercolorSettings): SizeMetrics {
-  const minPaperMm = Math.max(50, Math.min(settings.paperWidthCm, settings.paperHeightCm) * 10);
-  const strokeToPaperRatio = settings.brushTipMm / minPaperMm;
-  const strokeToPaperPercent = Math.round(strokeToPaperRatio * 1000) / 10;
+  const areaCm2 = Math.max(50, settings.paperWidthCm * settings.paperHeightCm);
+  const paperScaleBonus = Math.max(-0.5, Math.min(0.6, (Math.sqrt(areaCm2) - 28) / 30));
 
-  const autoRadius = Math.max(2, Math.min(9, 1.8 + strokeToPaperRatio * 88));
-  const brushAdjustment = (settings.brushOffset / 50) * 3.5;
-  const detailAdjustment = -(settings.detailOffset / 50) * 2.5;
+  // Scale ratio (0.6x fine .. 1.75x bold wash) coupled with paper size + user brush offset
+  const baseScale = 0.65 + (settings.simplificationScale - 1) * 0.32 - paperScaleBonus * 0.22;
+  const brushDelta = (settings.brushOffset / 50) * 0.45 - (settings.detailOffset / 50) * 0.25;
+  const brushScaleRatio = Math.max(0.45, Math.min(2.0, baseScale + brushDelta));
 
+  const mode =
+    MODE_SHADER_CONFIGS.find((m) => m.id === settings.stylePresetId) ?? MODE_SHADER_CONFIGS[0];
   const effectiveBrushRadius = Math.max(
     1,
-    Math.min(11, Math.round(autoRadius + brushAdjustment + detailAdjustment * 0.6))
+    Math.min(11, Math.round(mode.smoothRadiusPx * brushScaleRatio))
   );
 
-  const basePreserve = Math.max(0.1, Math.min(0.9, 0.78 - strokeToPaperRatio * 5.2));
+  const basePreserve = Math.max(
+    0.1,
+    Math.min(0.92, 0.96 - settings.simplificationScale * 0.18 + paperScaleBonus * 0.1)
+  );
   const effectiveDetailPreserve = Math.max(
     0.05,
     Math.min(
@@ -35,26 +41,33 @@ export function computeSizeMetrics(settings: WatercolorSettings): SizeMetrics {
     )
   );
 
-  let simplificationLabelKo = '균형 묘사 (표준 워시)';
+  let simplificationLabelKo = '균형 표현 (표준 수채화)';
   let recommendationKo =
-    '중간 크기의 색면과 핵심 형태를 균형 있게 잡은 뒤 필요한 부분만 세필로 정리하세요.';
+    '핵심 형태와 색면을 정리하되 중요한 윤곽은 남겨 균형 있게 그리기 좋은 밀도입니다.';
+  let multiBrushNoteKo =
+    `화지 ${settings.paperWidthCm.toFixed(0)}×${settings.paperHeightCm.toFixed(0)}cm 기준: 배경은 평붓·12호, 중경은 둥근붓 6~8호, 마무리 선은 세필 2~4호를 병행하세요.`;
 
-  if (effectiveBrushRadius >= 7) {
+  if (brushScaleRatio >= 1.35) {
     simplificationLabelKo = '대범한 단순화 (큰 색면 위주)';
     recommendationKo =
-      '화지 면적에 비해 붓이 크므로 잔묘사를 과감히 생략하고 큰 빛·그림자 덩어리로 한 번에 칠하세요.';
-  } else if (effectiveBrushRadius <= 2) {
-    simplificationLabelKo = '세밀 묘사 (디테일 보존)';
+      '잔묘사를 과감히 덜어내고 빛과 그림자의 큰 색면 위주로 붓질하도록 단순화했습니다.';
+    multiBrushNoteKo =
+      '넓은 평붓이나 둥근붓 10~14호 위주로 큰 덩어리를 먼저 깔고 세필 사용은 최소화하세요.';
+  } else if (brushScaleRatio <= 0.72) {
+    simplificationLabelKo = '세밀 묘사 (정밀 표현)';
     recommendationKo =
-      '큰 화지에 작은 붓을 사용하는 구성입니다. 큰 밑색 워시를 먼저 깔고 마른 뒤 세밀한 붓터치를 얹으세요.';
+      '창틀·식물 잎맥 등 미세 형태까지 보존했습니다. 큰 밑색 워시 후 마른 상태에서 세필로 묘사하세요.';
+    multiBrushNoteKo =
+      '큰 면은 중형 둥근붓(6~8호)으로 먼저 채우고, 마른 뒤 세필 1~3호로 정밀 묘사하세요.';
   }
 
   return {
     effectiveBrushRadius,
     effectiveDetailPreserve,
-    strokeToPaperPercent,
+    brushScaleRatio,
     simplificationLabelKo,
     recommendationKo,
+    multiBrushNoteKo,
   };
 }
 
@@ -151,7 +164,6 @@ export function fitRgbaToPaperAspect(
     return { data: out, width: cropW, height: cropH };
   }
 
-  // mode === 'fit' (letterbox/pillarbox with cotton paper margin)
   let outW = srcW;
   let outH = srcH;
   if (srcAspect > targetAspect) {
@@ -225,10 +237,6 @@ function paperGrainNoise(x: number, y: number): number {
   return 0.5 + 0.32 * n1 + 0.18 * n2;
 }
 
-/**
- * Separable box blur on a 1-channel luminance array to suppress high-frequency texture noise
- * (brick, gravel, leaf veins) before extracting structural underdrawing outlines.
- */
 function smoothLuminanceField(
   lum: Float32Array,
   width: number,
@@ -240,7 +248,6 @@ function smoothLuminanceField(
   const temp = new Float32Array(lum.length);
   const out = new Float32Array(lum.length);
 
-  // Horizontal pass
   for (let y = 0; y < height; y++) {
     const rowOff = y * width;
     for (let x = 0; x < width; x++) {
@@ -256,7 +263,6 @@ function smoothLuminanceField(
     }
   }
 
-  // Vertical pass
   for (let y = 0; y < height; y++) {
     const y0 = Math.max(0, y - r);
     const y1 = Math.min(height - 1, y + r);
@@ -359,6 +365,7 @@ export interface RawPipelineResult {
   valueBuffer: Uint8ClampedArray;
   sketchBuffer: Uint8ClampedArray;
   stepMaskBuffers: Uint8ClampedArray[];
+  isolatedMaskBuffers: Uint8ClampedArray[];
   dominantSwatches: MixingRecipe[];
   washSteps: WashStepGuide[];
   sizeMetrics: SizeMetrics;
@@ -370,6 +377,7 @@ export interface PipelineOutputs {
   valueData: ImageData;
   sketchData: ImageData;
   stepMasks: ImageData[];
+  isolatedMasks: ImageData[];
   dominantSwatches: MixingRecipe[];
   washSteps: WashStepGuide[];
   sizeMetrics: SizeMetrics;
@@ -380,28 +388,37 @@ export function runWatercolorPipelineRaw(
   rawWidth: number,
   rawHeight: number,
   settings: WatercolorSettings,
-  gamutModel: PaletteGamutModel
+  gamutModel: PaletteGamutModel,
+  precomputedAdjustedSource?: Uint8ClampedArray,
+  precomputedWatercolorBuffer?: Uint8ClampedArray
 ): RawPipelineResult {
-  // 1. Paper aspect framing (original / crop / fit)
-  const fitted = fitRgbaToPaperAspect(
-    rawSourceData,
-    rawWidth,
-    rawHeight,
-    settings.paperWidthCm,
-    settings.paperHeightCm,
-    settings.aspectFitMode
-  );
-  const { width, height } = fitted;
+  let width = rawWidth;
+  let height = rawHeight;
+  let src: Uint8ClampedArray;
 
-  // 2. Pre-adjustments (Exposure, Contrast, Warmth)
-  const src = applyPreAdjustments(
-    fitted.data,
-    settings.preExposure,
-    settings.preContrast,
-    settings.preWarmth
-  );
+  if (precomputedAdjustedSource) {
+    src = precomputedAdjustedSource;
+  } else {
+    const fitted = fitRgbaToPaperAspect(
+      rawSourceData,
+      rawWidth,
+      rawHeight,
+      settings.paperWidthCm,
+      settings.paperHeightCm,
+      settings.aspectFitMode
+    );
+    width = fitted.width;
+    height = fitted.height;
+    src = applyPreAdjustments(
+      fitted.data,
+      settings.preExposure,
+      settings.preContrast,
+      settings.preWarmth
+    );
+  }
 
-  // Scale brush kernel proportionally to working resolution so 600px proxy & 1100px HQ match visually
+  const mode =
+    MODE_SHADER_CONFIGS.find((m) => m.id === settings.stylePresetId) ?? MODE_SHADER_CONFIGS[0];
   const baseMetrics = computeSizeMetrics(settings);
   const resScale = Math.max(width, height) / 680;
   const scaledRadius = Math.max(
@@ -409,7 +426,6 @@ export function runWatercolorPipelineRaw(
     Math.min(11, Math.round(baseMetrics.effectiveBrushRadius * resScale))
   );
 
-  // Precompute luminance once
   const totalPixels = width * height;
   const srcLum = new Float32Array(totalPixels);
   for (let i = 0; i < totalPixels; i++) {
@@ -417,63 +433,120 @@ export function runWatercolorPipelineRaw(
     srcLum[i] = 0.299 * src[p] + 0.587 * src[p + 1] + 0.114 * src[p + 2];
   }
 
-  // 3. Edge-preserving painterly brush abstraction
-  const abstracted = applyWatercolorKuwahara(src, srcLum, width, height, scaledRadius);
-
-  // Structural luminance for noise-free underdrawing contour extraction
   const sketchSmoothRadius = Math.max(1, Math.round(scaledRadius * 0.55));
   const structLum = smoothLuminanceField(srcLum, width, height, sketchSmoothRadius);
 
-  const detailBlend = baseMetrics.effectiveDetailPreserve * 0.45;
-  const remapBlend = settings.paletteRemapStrength / 100;
-  const washLift = (settings.washTransparency / 100) * 0.24;
-  const wetEdgeStrength = (settings.wetEdgeIntensity / 100) * 0.42;
-  const grainStrength = (settings.paperGrain / 100) * 0.095;
+  let wcOut: Uint8ClampedArray;
 
-  const painterly = new Uint8ClampedArray(src.length);
-  const granulationMap = new Float32Array(totalPixels);
+  if (precomputedWatercolorBuffer) {
+    wcOut = precomputedWatercolorBuffer;
+  } else {
+    // CPU Fallback if WebGL2 unavailable
+    const abstracted = applyWatercolorKuwahara(src, srcLum, width, height, scaledRadius);
+    const detailBlend = baseMetrics.effectiveDetailPreserve * 0.35;
+    const remapBlend = settings.paletteRemapStrength / 100;
+    const washLift = (settings.washTransparency / 100) * 0.14;
+    const wetEdgeStrength = mode.wetEdgeStrength * (settings.wetEdgeIntensity / 55);
+    const grainStrength = mode.paperStrength * (settings.paperGrain / 45) * 0.45;
 
-  for (let i = 0; i < totalPixels; i++) {
-    const p = i * 4;
-    const r = abstracted[p] * (1 - detailBlend) + src[p] * detailBlend;
-    const g = abstracted[p + 1] * (1 - detailBlend) + src[p + 1] * detailBlend;
-    const b = abstracted[p + 2] * (1 - detailBlend) + src[p + 2] * detailBlend;
+    const painterly = new Uint8ClampedArray(src.length);
+    const granulationMap = new Float32Array(totalPixels);
 
-    const [mr, mg, mb, gran] = mapRgbAndGranulationViaLut(
-      gamutModel.lut,
-      gamutModel.granulationLut,
-      r,
-      g,
-      b
-    );
-    granulationMap[i] = gran * remapBlend;
+    for (let i = 0; i < totalPixels; i++) {
+      const p = i * 4;
+      const r = abstracted[p] * (1 - detailBlend) + src[p] * detailBlend;
+      const g = abstracted[p + 1] * (1 - detailBlend) + src[p + 1] * detailBlend;
+      const b = abstracted[p + 2] * (1 - detailBlend) + src[p + 2] * detailBlend;
 
-    const rr = r * (1 - remapBlend) + mr * remapBlend;
-    const gg = g * (1 - remapBlend) + mg * remapBlend;
-    const bb = b * (1 - remapBlend) + mb * remapBlend;
+      const [mr, mg, mb, gran] = mapRgbAndGranulationViaLut(
+        gamutModel.lut,
+        gamutModel.granulationLut,
+        r,
+        g,
+        b
+      );
+      granulationMap[i] = gran * remapBlend;
 
-    painterly[p] = clamp255(rr * (1 - washLift) + 250 * washLift);
-    painterly[p + 1] = clamp255(gg * (1 - washLift) + 249 * washLift);
-    painterly[p + 2] = clamp255(bb * (1 - washLift) + 247 * washLift);
-    painterly[p + 3] = 255;
+      const rr = r * (1 - remapBlend) + mr * remapBlend;
+      const gg = g * (1 - remapBlend) + mg * remapBlend;
+      const bb = b * (1 - remapBlend) + mb * remapBlend;
+
+      painterly[p] = clamp255(rr * (1 - washLift) + 250 * washLift);
+      painterly[p + 1] = clamp255(gg * (1 - washLift) + 249 * washLift);
+      painterly[p + 2] = clamp255(bb * (1 - washLift) + 247 * washLift);
+      painterly[p + 3] = 255;
+    }
+
+    wcOut = new Uint8ClampedArray(painterly.length);
+    for (let y = 0; y < height; y++) {
+      const ym = y > 0 ? y - 1 : 0;
+      const yp = y < height - 1 ? y + 1 : height - 1;
+      for (let x = 0; x < width; x++) {
+        const xm = x > 0 ? x - 1 : 0;
+        const xp = x < width - 1 ? x + 1 : width - 1;
+        const pixelIdx = y * width + x;
+        const idx = pixelIdx * 4;
+        const pL = (y * width + xm) * 4;
+        const pR = (y * width + xp) * 4;
+        const pU = (ym * width + x) * 4;
+        const pD = (yp * width + x) * 4;
+
+        const lumL = 0.299 * painterly[pL] + 0.587 * painterly[pL + 1] + 0.114 * painterly[pL + 2];
+        const lumR = 0.299 * painterly[pR] + 0.587 * painterly[pR + 1] + 0.114 * painterly[pR + 2];
+        const lumU = 0.299 * painterly[pU] + 0.587 * painterly[pU + 1] + 0.114 * painterly[pU + 2];
+        const lumD = 0.299 * painterly[pD] + 0.587 * painterly[pD + 1] + 0.114 * painterly[pD + 2];
+
+        const grad = Math.abs(lumR - lumL) + Math.abs(lumD - lumU);
+        const edgeFactor = Math.min(1, grad / 70) * wetEdgeStrength;
+        const grain = paperGrainNoise(x, y);
+        const totalGrain = grainStrength * (1 + granulationMap[pixelIdx] * 0.4);
+        const paperFactor = 1 - totalGrain * (1 - grain);
+
+        let wr = clamp255(painterly[idx] * (1 - edgeFactor * 0.45) * paperFactor);
+        let wg = clamp255(painterly[idx + 1] * (1 - edgeFactor * 0.42) * paperFactor);
+        let wb = clamp255(painterly[idx + 2] * (1 - edgeFactor * 0.38) * paperFactor);
+
+        if (mode.inkLineStrength > 0.2) {
+          const sGrad =
+            Math.abs(structLum[y * width + xp] - structLum[y * width + xm]) +
+            Math.abs(structLum[yp * width + x] - structLum[ym * width + x]);
+          if (sGrad > 36) {
+            const inkAlpha = Math.min(0.8, ((sGrad - 36) / 60) * mode.inkLineStrength);
+            wr = clamp255(wr * (1 - inkAlpha) + 35 * inkAlpha);
+            wg = clamp255(wg * (1 - inkAlpha) + 31 * inkAlpha);
+            wb = clamp255(wb * (1 - inkAlpha) + 28 * inkAlpha);
+          }
+        }
+
+        wcOut[idx] = wr;
+        wcOut[idx + 1] = wg;
+        wcOut[idx + 2] = wb;
+        wcOut[idx + 3] = 255;
+      }
+    }
   }
 
-  const wcOut = new Uint8ClampedArray(painterly.length);
-  const valueOut = new Uint8ClampedArray(painterly.length);
-  const sketchOut = new Uint8ClampedArray(painterly.length);
+  const valueOut = new Uint8ClampedArray(wcOut.length);
+  const sketchOut = new Uint8ClampedArray(wcOut.length);
 
   const stepBuffers = [
-    new Uint8ClampedArray(painterly.length),
-    new Uint8ClampedArray(painterly.length),
-    new Uint8ClampedArray(painterly.length),
-    new Uint8ClampedArray(painterly.length),
+    new Uint8ClampedArray(wcOut.length),
+    new Uint8ClampedArray(wcOut.length),
+    new Uint8ClampedArray(wcOut.length),
+    new Uint8ClampedArray(wcOut.length),
+  ];
+
+  const isolatedBuffers = [
+    new Uint8ClampedArray(wcOut.length),
+    new Uint8ClampedArray(wcOut.length),
+    new Uint8ClampedArray(wcOut.length),
+    new Uint8ClampedArray(wcOut.length),
   ];
 
   const stageCounts = [0, 0, 0, 0];
   const stageSamples: Array<Array<[number, number, number]>> = [[], [], [], []];
   const globalSamples: Array<[number, number, number]> = [];
 
-  // Underdrawing threshold rises slightly when brush simplification increases so fine texture noise drops out
   const simplificationBias = (1 - baseMetrics.effectiveDetailPreserve) * 14;
   const sketchThresh = 16 + (100 - settings.sketchSensitivity) * 0.65 + simplificationBias;
   const sketchDarkness = 0.35 + (settings.sketchWeight / 100) * 0.65;
@@ -493,32 +566,19 @@ export function runWatercolorPipelineRaw(
       const pU = (ym * width + x) * 4;
       const pD = (yp * width + x) * 4;
 
-      const lumC =
-        0.299 * painterly[idx] + 0.587 * painterly[idx + 1] + 0.114 * painterly[idx + 2];
-      const lumL = 0.299 * painterly[pL] + 0.587 * painterly[pL + 1] + 0.114 * painterly[pL + 2];
-      const lumR = 0.299 * painterly[pR] + 0.587 * painterly[pR + 1] + 0.114 * painterly[pR + 2];
-      const lumU = 0.299 * painterly[pU] + 0.587 * painterly[pU + 1] + 0.114 * painterly[pU + 2];
-      const lumD = 0.299 * painterly[pD] + 0.587 * painterly[pD + 1] + 0.114 * painterly[pD + 2];
+      const wr = wcOut[idx];
+      const wg = wcOut[idx + 1];
+      const wb = wcOut[idx + 2];
+
+      const lumC = 0.299 * wr + 0.587 * wg + 0.114 * wb;
+      const lumL = 0.299 * wcOut[pL] + 0.587 * wcOut[pL + 1] + 0.114 * wcOut[pL + 2];
+      const lumR = 0.299 * wcOut[pR] + 0.587 * wcOut[pR + 1] + 0.114 * wcOut[pR + 2];
+      const lumU = 0.299 * wcOut[pU] + 0.587 * wcOut[pU + 1] + 0.114 * wcOut[pU + 2];
+      const lumD = 0.299 * wcOut[pD] + 0.587 * wcOut[pD + 1] + 0.114 * wcOut[pD + 2];
 
       const grad = Math.abs(lumR - lumL) + Math.abs(lumD - lumU);
-      const edgeFactor = Math.min(1, grad / 70) * wetEdgeStrength;
 
-      // Paper grain + pigment granulation settling in paper tooth valleys
-      const grain = paperGrainNoise(x, y);
-      const granFactor = granulationMap[pixelIdx];
-      const totalGrain = grainStrength * (1 + granFactor * 0.9);
-      const grainMod = 1 - totalGrain + grain * totalGrain * 1.42;
-
-      const wr = clamp255(painterly[idx] * (1 - edgeFactor * 0.55) * grainMod);
-      const wg = clamp255(painterly[idx + 1] * (1 - edgeFactor * 0.52) * grainMod);
-      const wb = clamp255(painterly[idx + 2] * (1 - edgeFactor * 0.45) * grainMod);
-
-      wcOut[idx] = wr;
-      wcOut[idx + 1] = wg;
-      wcOut[idx + 2] = wb;
-      wcOut[idx + 3] = 255;
-
-      // Value Map (3, 5, or 7 clean steps)
+      // Value Map (3, 5, or 7 steps)
       const vSteps = settings.valueSteps;
       const normL = lumC / 255;
       const qLevel = Math.min(vSteps - 1, Math.floor(normL * vSteps));
@@ -528,7 +588,7 @@ export function runWatercolorPipelineRaw(
       valueOut[idx + 2] = clamp255(qVal + 3);
       valueOut[idx + 3] = 255;
 
-      // Underdrawing: structural smoothed edges + painterly color boundary edges (noise-free)
+      // Underdrawing
       const sLumL = structLum[y * width + xm];
       const sLumR = structLum[y * width + xp];
       const sLumU = structLum[ym * width + x];
@@ -537,7 +597,7 @@ export function runWatercolorPipelineRaw(
         (sLumR - sLumL) * (sLumR - sLumL) + (sLumD - sLumU) * (sLumD - sLumU)
       );
       const combinedEdge =
-        sGrad * (0.45 + baseMetrics.effectiveDetailPreserve * 0.55) + grad * 0.45;
+        sGrad * (0.45 + baseMetrics.effectiveDetailPreserve * 0.55) + grad * 0.42;
 
       const lineStrength =
         combinedEdge > sketchThresh
@@ -550,7 +610,7 @@ export function runWatercolorPipelineRaw(
       sketchOut[idx + 2] = clamp255(pencilVal - lineStrength * 6);
       sketchOut[idx + 3] = 255;
 
-      // 4-Stage Wash Progression
+      // 4 Tonal Zones
       let stage = 3;
       if (normL >= 0.72) stage = 0;
       else if (normL >= 0.48) stage = 1;
@@ -564,74 +624,113 @@ export function runWatercolorPipelineRaw(
         stageSamples[stage].push(sampleRgb);
       }
 
+      const ghost = clamp255(246 - lineStrength * 65);
       for (let s = 0; s < 4; s++) {
         if (stage <= s) {
           stepBuffers[s][idx] = wr;
           stepBuffers[s][idx + 1] = wg;
           stepBuffers[s][idx + 2] = wb;
         } else {
-          const ghost = clamp255(246 - lineStrength * 65);
           stepBuffers[s][idx] = ghost;
           stepBuffers[s][idx + 1] = ghost;
           stepBuffers[s][idx + 2] = clamp255(ghost + 2);
         }
         stepBuffers[s][idx + 3] = 255;
+
+        if (stage === s) {
+          isolatedBuffers[s][idx] = wr;
+          isolatedBuffers[s][idx + 1] = wg;
+          isolatedBuffers[s][idx + 2] = wb;
+        } else {
+          isolatedBuffers[s][idx] = ghost;
+          isolatedBuffers[s][idx + 1] = ghost;
+          isolatedBuffers[s][idx + 2] = clamp255(ghost + 2);
+        }
+        isolatedBuffers[s][idx + 3] = 255;
       }
     }
   }
 
   const dominantSwatches = extractTopMixingRecipes(globalSamples, gamutModel, 6);
 
+  // Section 4.2 Mode-synchronized step 1 & step 4 tips
+  const step1TipByMode: Record<string, string> = {
+    landscape:
+      '1단계에서 하늘과 원경 종이에 맑은 물을 먼저 칠해 젖은 상태(Wet-on-Wet)로 번지게 두세요.',
+    portrait:
+      '피부 톤은 물기를 적당히 조절해 얼룩을 피하고, 밝은 이마·광대 여백을 먼저 확보하세요.',
+    botanical:
+      '꽃잎의 가장 밝은 하이라이트는 종이 흰색으로 남기고, 잎맥 방향을 따라 맑게 1차 밑색을 깔아주세요.',
+    food:
+      '음식의 윤기와 반사광(하이라이트) 영역을 칠하지 않고 남겨야 신선하고 먹음직스러운 질감이 살아납니다.',
+    urban:
+      '1단계에서 방수 펜이나 연필로 주요 건축 구조선을 먼저 잡은 뒤, 선 밖으로 살짝 넘치듯 가볍게 담채를 올리세요.',
+    standard:
+      '가장 밝은 곳은 종이 흰색을 남기거나 옅게 밑색을 깐 뒤, 마르기 전에 부드럽게 닦아내거나 경계를 풀어주세요.',
+  };
+
+  const step4TipByMode: Record<string, string> = {
+    landscape:
+      '원경은 부드럽게 남기고 근경의 바위·나뭇가지 등 어두운 악센트만 마른 뒤 또렷하게 찍어 거리감을 만드세요.',
+    portrait:
+      '눈동자, 속눈썹, 입술 틈새 등 어두운 악센트는 앞 단계 피부 톤이 완전히 마른 4단계에 가볍게 얹으세요.',
+    botanical:
+      '줄기 교차점과 꽃받침 안쪽의 깊은 그림자만 건조한 상태에서 세필로 정리하면 입체감이 살아납니다.',
+    food:
+      '접시 접지면 그림자와 그을린 질감 등 가장 짙은 포인트만 짧게 짚어 윤기 대비를 극대화하세요.',
+    urban:
+      '창문 틈과 처마 밑 그림자를 진한 색이나 펜선으로 짚어주면 건축 스케치 특유의 밀도가 살아납니다.',
+    standard:
+      '전체 화면을 다 어둡게 칠하기보다 꼭 필요한 어두운 악센트만 건조한 화면 위에 선명하게 얹어 마무리하세요.',
+  };
+
   const stageMeta = [
     {
       stepNumber: 1 as const,
-      titleKo: '1단계: 빛과 1차 옅은 워시',
-      subtitleKo: '하이라이트(종이 여백) 보존 및 하늘·배경 등 넓은 면 채색',
+      titleKo: '1구간 · 하이라이트 및 밝은 밑색',
+      subtitleKo: '종이 여백 보존 영역과 하늘·밝은 면의 1차 워시 색상',
       valueRange: '명도 72% 이상 (High Key)',
       dilutionGuide: '옅은 글레이징 (맑은 물 위주)',
-      paperConditionKo: '젖은 종이 (Wet-on-Wet 권장)',
-      brushRecommendation: settings.brushTipMm >= 10 ? '평붓 / 12호 이상' : '둥근붓 10~12호',
-      tipsKo:
-        '가장 밝은 하이라이트는 물감을 칠하지 않고 종이 흰색으로 비워두세요. 맑은 워시로 경계 없이 한 번에 이어서 칠하는 것이 핵심입니다.',
+      paperConditionKo:
+        mode.id === 'landscape' ? '젖은 종이 (Wet-on-Wet 권장)' : '맑은 워시 · 여백 보존',
+      brushRecommendation: '넓은 평붓 / 둥근붓 10~14호',
+      tipsKo: step1TipByMode[mode.id] ?? step1TipByMode.standard,
     },
     {
       stepNumber: 2 as const,
-      titleKo: '2단계: 중간 톤과 형태 덩어리',
-      subtitleKo: '주요 피사체의 고유색과 중간 명도 색면을 올려줍니다',
+      titleKo: '2구간 · 중간 톤 및 고유색',
+      subtitleKo: '사물의 기본 색채와 중간 명도 면이 분포한 영역',
       valueRange: '명도 48% ~ 72% (Mid-Light)',
       dilutionGuide: '중간 톤 (표준 수채 농도)',
-      paperConditionKo: '완전 건조 후 (Wet-on-Dry)',
-      brushRecommendation: `주력 붓 (${settings.brushTipMm}mm 전후)`,
-      tipsKo:
-        '1차 워시가 완전히 마른 뒤 올려야 형태 외곽선이 번지지 않고 또렷해집니다. 투명 안료 위주로 맑게 쌓아 주세요.',
+      paperConditionKo: '건조 후 형태 잡기 (Wet-on-Dry)',
+      brushRecommendation: '둥근붓 6~10호',
+      tipsKo: `${mode.guideHintKo} 마른 뒤 겹쳐 칠하거나(Glazing), 밝은 형태 주변을 감싸 칠해(Negative Painting) 모양을 살릴 수 있습니다.`,
     },
     {
       stepNumber: 3 as const,
-      titleKo: '3단계: 그림자와 글레이징',
-      subtitleKo: '광원 반대편 그림자 및 색온도 변화를 주는 겹쳐 칠하기',
+      titleKo: '3구간 · 중간 어둠과 그림자',
+      subtitleKo: '입체감을 만드는 주 그림자와 반사광 경계 색면',
       valueRange: '명도 25% ~ 48% (Mid-Dark)',
       dilutionGuide: '중간~진한 농도 (크림 점도)',
       paperConditionKo: '반건조~마른 종이',
-      brushRecommendation: '둥근붓 6~8호',
+      brushRecommendation: '둥근붓 4~8호',
       tipsKo:
-        '그림자 색은 단순 검은색 대신 고유색에 보색이나 울트라마린·번트 시에나를 섞어 탁해지지 않게 깊이감을 만드세요.',
+        '보색이나 울트라마린·번트 시에나 조합으로 투명한 그림자를 쌓으세요. 필요하면 어두운 색 위에 젖은 붓으로 빛 줄기를 닦아낼 수도 있습니다.',
     },
     {
       stepNumber: 4 as const,
-      titleKo: '4단계: 어두운 악센트와 세부 묘사',
-      subtitleKo: '가장 어두운 명암(Darkest Darks)과 세필 디테일 마무리',
+      titleKo: '4구간 · 최암부 및 악센트',
+      subtitleKo: '시선을 고정하는 가장 어두운 점·선·틈새 명암',
       valueRange: '명도 25% 미만 (Deep Accent)',
       dilutionGuide: '진한 원액 (물기 최소)',
-      paperConditionKo: '완전 건조 후 건필·세필',
-      brushRecommendation: '세필 2~4호',
-      tipsKo:
-        '창문 틈, 나뭇가지, 접지면 그림자 등 전체의 10% 내외 어두운 포인트만 선명하게 찍어주면 그림 전체의 밀도가 살아납니다.',
+      paperConditionKo: '완전 건조 후 정밀 터치',
+      brushRecommendation: '세필 1~4호',
+      tipsKo: step4TipByMode[mode.id] ?? step4TipByMode.standard,
     },
   ];
 
   const washSteps: WashStepGuide[] = stageMeta.map((meta, idx) => {
     const rawSwatches = extractTopMixingRecipes(stageSamples[idx], gamutModel, 3);
-    // In Stage 1 & 2, prioritize transparent mixes first; in Stage 3 & 4 allow semi-opaque freely
     const orderedSwatches =
       idx <= 1
         ? [...rawSwatches].sort((a, b) => {
@@ -660,6 +759,7 @@ export function runWatercolorPipelineRaw(
     valueBuffer: valueOut,
     sketchBuffer: sketchOut,
     stepMaskBuffers: stepBuffers,
+    isolatedMaskBuffers: isolatedBuffers,
     dominantSwatches,
     washSteps,
     sizeMetrics: baseMetrics,
@@ -676,6 +776,7 @@ export function hydratePipelineOutputs(raw: RawPipelineResult): PipelineOutputs 
     valueData: toImageData(raw.valueBuffer),
     sketchData: toImageData(raw.sketchBuffer),
     stepMasks: raw.stepMaskBuffers.map(toImageData),
+    isolatedMasks: raw.isolatedMaskBuffers.map(toImageData),
     dominantSwatches: raw.dominantSwatches,
     washSteps: raw.washSteps,
     sizeMetrics: raw.sizeMetrics,
