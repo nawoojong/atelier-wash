@@ -412,20 +412,68 @@ export const SizeBrushPanel: React.FC<SizeBrushPanelProps> = ({
             <div className="mb-2 flex items-center justify-between">
               <span className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800">
                 <Sun className="h-3.5 w-3.5 text-[#1D4ED8]" />
-                <span>변환 전 사진 보정</span>
+                <span>사진 전처리 및 보정</span>
               </span>
               <button
                 type="button"
-                onClick={() => onUpdate({ preExposure: 0, preContrast: 0, preWarmth: 0 })}
+                onClick={() =>
+                  onUpdate({
+                    preExposure: 0,
+                    preContrast: 0,
+                    preWarmth: 0,
+                    preShadowLift: 28,
+                    preHighlightCompress: 24,
+                    preLocalContrast: 22,
+                    preAutoWhiteBalance: false,
+                  })
+                }
                 className="text-[11px] font-medium text-[#1D4ED8] hover:underline"
               >
-                보정 초기화
+                전처리 초기화
               </button>
             </div>
 
             <div className="flex flex-col gap-3">
+              <label className="flex items-center justify-between rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-2 text-xs">
+                <span className="font-medium text-zinc-700">자동 화이트밸런스 (색온도 중화)</span>
+                <input
+                  type="checkbox"
+                  checked={settings.preAutoWhiteBalance}
+                  onChange={(e) => onUpdate({ preAutoWhiteBalance: e.target.checked })}
+                  className="h-4 w-4 accent-[#1D4ED8]"
+                />
+              </label>
+
               <SliderRow
-                label="노출 (밝기)"
+                label="국소 암부 복원 (Shadow Lift)"
+                valueLabel={`${settings.preShadowLift}%`}
+                min={0}
+                max={100}
+                value={settings.preShadowLift}
+                onChange={(v) => onUpdate({ preShadowLift: v })}
+                hint="하늘은 날리지 않고 처마·골목 등 어두운 영역의 형태만 살립니다."
+              />
+
+              <SliderRow
+                label="하이라이트 여백 압축"
+                valueLabel={`${settings.preHighlightCompress}%`}
+                min={0}
+                max={100}
+                value={settings.preHighlightCompress}
+                onChange={(v) => onUpdate({ preHighlightCompress: v })}
+              />
+
+              <SliderRow
+                label="로컬 명암 대비 (빛·그림자 분리)"
+                valueLabel={`${settings.preLocalContrast}%`}
+                min={0}
+                max={100}
+                value={settings.preLocalContrast}
+                onChange={(v) => onUpdate({ preLocalContrast: v })}
+              />
+
+              <SliderRow
+                label="전체 노출 (밝기)"
                 valueLabel={`${settings.preExposure > 0 ? '+' : ''}${settings.preExposure}`}
                 min={-40}
                 max={40}
@@ -434,7 +482,7 @@ export const SizeBrushPanel: React.FC<SizeBrushPanelProps> = ({
               />
 
               <SliderRow
-                label="명암 대비"
+                label="전체 명암 대비"
                 valueLabel={`${settings.preContrast > 0 ? '+' : ''}${settings.preContrast}`}
                 min={-40}
                 max={40}

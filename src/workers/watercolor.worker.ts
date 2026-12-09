@@ -16,6 +16,7 @@ export interface WorkerRequest {
   activePigments: Pigment[];
   precomputedAdjustedBuffer?: ArrayBuffer;
   precomputedWatercolorBuffer?: ArrayBuffer;
+  precomputedSketchBuffer?: ArrayBuffer;
 }
 
 export interface WorkerResponse {
@@ -37,6 +38,7 @@ self.onmessage = (e: MessageEvent<WorkerRequest>) => {
     activePigments,
     precomputedAdjustedBuffer,
     precomputedWatercolorBuffer,
+    precomputedSketchBuffer,
   } = e.data;
 
   const signature = activePigments.map((p) => `${p.id}:${p.hex}`).join('|');
@@ -66,7 +68,8 @@ self.onmessage = (e: MessageEvent<WorkerRequest>) => {
     settings,
     cachedGamutModel,
     precomputedAdjustedBuffer ? workingData : undefined,
-    precomputedWatercolorBuffer ? new Uint8ClampedArray(precomputedWatercolorBuffer) : undefined
+    precomputedWatercolorBuffer ? new Uint8ClampedArray(precomputedWatercolorBuffer) : undefined,
+    precomputedSketchBuffer ? new Uint8ClampedArray(precomputedSketchBuffer) : undefined
   );
 
   const transferables: Transferable[] = [

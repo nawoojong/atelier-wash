@@ -431,6 +431,185 @@ void main() {
 }
 `;
 
+// Sketch Pass S1: Separable Horizontal Gaussian Blurs (sigma, 1.6*sigma, 2.3*sigma) on Pass 1 Wash Luminance
+const PASS_SKETCH_BLUR_H_FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uWash;
+uniform vec2 uTexel;
+uniform float uSigma;
+out vec4 fragColor;
+
+float lumaSrgb(vec3 c) {
+  return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+void main() {
+  float s1 = max(0.85, uSigma);
+  float s2 = s1 * 1.6;
+  float s3 = s1 * 2.35;
+  float stepPx = max(1.0, s1 * 0.42);
+
+  float sum1 = 0.0, w1 = 0.0;
+  float sum2 = 0.0, w2 = 0.0;
+  float sum3 = 0.0, w3 = 0.0;
+
+  for (int i = -6; i <= 6; i++) {
+    float dx = float(i) * stepPx;
+    vec2 sUv = clamp(vUv + vec2(dx * uTexel.x, 0.0), vec2(0.001), vec2(0.999));
+    float l = lumaSrgb(texture(uWash, sUv).rgb);
+
+    float k1 = exp(-(dx * dx) / (2.0 * s1 * s1));
+    float k2 = exp(-(dx * dx) / (2.0 * s2 * s2));
+    float k3 = exp(-(dx * dx) / (2.0 * s3 * s3));
+
+    sum1 += l * k1; w1 += k1;
+    sum2 += l * k2; w2 += k2;
+    sum3 += l * k3; w3 += k3;
+  }
+
+  fragColor = vec4(sum1 / w1, sum2 / w2, sum3 / w3, 1.0);
+}
+`;
+
+// Sketch Pass S2: Separable Vertical Gaussian Blurs finishing G_sigma, G_ksigma, and Shadow Field
+const PASS_SKETCH_BLUR_V_FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uSketchH;
+uniform vec2 uTexel;
+uniform float uSigma;
+out vec4 fragColor;
+
+void main() {
+  float s1 = max(0.85, uSigma);
+  float s2 = s1 * 1.6;
+  float s3 = s1 * 2.35;
+  float stepPx = max(1.0, s1 * 0.42);
+
+  float sum1 = 0.0, w1 = 0.0;
+  float sum2 = 0.0, w2 = 0.0;
+  float sum3 = 0.0, w3 = 0.0;
+
+  for (int i = -6; i <= 6; i++) {
+    float dy = float(i) * stepPx;
+    vec2 sUv = clamp(vUv + vec2(0.0, dy * uTexel.y), vec2(0.001), vec2(0.999));
+    vec3 s = texture(uSketchH, sUv).rgb;
+
+    float k1 = exp(-(dy * dy) / (2.0 * s1 * s1));
+    float k2 = exp(-(dy * dy) / (2.0 * s2 * s2));
+    float k3 = exp(-(dy * dy) / (2.0 * s3 * s3));
+
+    sum1 += s.r * k1; w1 += k1;
+    sum2 += s.g * k2; w2 += k2;
+    sum3 += s.b * k3; w3 += k3;
+  }
+
+  fragColor = vec4(sum1 / w1, sum2 / w2, sum3 / w3, 1.0);
+}
+`;
+
+// Sketch Pass S3: XDoG Soft Threshold + Tensor Coherence + Shadow Boundary + Graphite Paper Tooth
+const PASS_SKETCH_XDOG_FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uSketchBlur;
+uniform sampler2D uTensor;
+uniform vec2 uTexel;
+uniform vec2 uResolution;
+uniform float uSharpness;
+uniform float uThreshold;
+uniform float uWeight;
+uniform float uHighlightSuppress;
+uniform float uCoherenceBoost;
+uniform float uShadowBoundary;
+uniform float uPencilTexture;
+out vec4 fragColor;
+
+float hash21(vec2 p) {
+  p = fract(p * vec2(234.34, 435.345));
+  p += dot(p, p + 34.23);
+  return fract(p.x * p.y);
+}
+
+float noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+    mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+    f.y
+  );
+}
+
+float paperHeight(vec2 px) {
+  float coarse = noise(px * 0.16);
+  float medium = noise(px * 0.45 + vec2(13.7, 7.3));
+  float grain = noise(px * 1.15 + vec2(29.1, 41.9));
+  return clamp(coarse * 0.45 + medium * 0.35 + grain * 0.20, 0.0, 1.0);
+}
+
+int tonalZone3(float lum) {
+  if (lum >= 0.68) return 2;
+  if (lum >= 0.36) return 1;
+  return 0;
+}
+
+void main() {
+  vec3 blurSample = texture(uSketchBlur, vUv).rgb;
+  float g1 = blurSample.r;
+  float g2 = blurSample.g;
+  float valSmooth = blurSample.b;
+
+  float coherence = texture(uTensor, vUv).b;
+
+  // Winnemoller XDoG centered in flat-invariant contrast form: 1 + p*(G1 - 0.992*G2)
+  float xdog = 1.0 + uSharpness * (g1 - 0.992 * g2);
+
+  float stroke = 0.0;
+  if (xdog < uThreshold) {
+    stroke = clamp(-tanh(5.8 * (xdog - uThreshold)), 0.0, 1.0);
+  }
+
+  // Suppress sky cloud wisps / subtle skin sheen while boosting coherent contours
+  float hlFactor = 1.0 - uHighlightSuppress * smoothstep(0.66, 0.90, g2);
+  float cohFactor = mix(1.0, 0.38 + 0.85 * coherence, uCoherenceBoost);
+
+  stroke = clamp(stroke * hlFactor * cohFactor * uWeight, 0.0, 1.0);
+
+  // Step 3: 3-stage tonal shadow boundary dashed guide
+  float guideAlpha = 0.0;
+  if (uShadowBoundary > 0.5) {
+    int zC = tonalZone3(valSmooth);
+    float off = 1.5;
+    int zL = tonalZone3(texture(uSketchBlur, clamp(vUv + vec2(-off * uTexel.x, 0.0), vec2(0.001), vec2(0.999))).b);
+    int zR = tonalZone3(texture(uSketchBlur, clamp(vUv + vec2(off * uTexel.x, 0.0), vec2(0.001), vec2(0.999))).b);
+    int zU = tonalZone3(texture(uSketchBlur, clamp(vUv + vec2(0.0, -off * uTexel.y), vec2(0.001), vec2(0.999))).b);
+    int zD = tonalZone3(texture(uSketchBlur, clamp(vUv + vec2(0.0, off * uTexel.y), vec2(0.001), vec2(0.999))).b);
+
+    if (zC != zL || zC != zR || zC != zU || zC != zD) {
+      float dash = smoothstep(0.30, 0.45, fract((gl_FragCoord.x + gl_FragCoord.y) * 0.09));
+      guideAlpha = dash * 0.27;
+    }
+  }
+
+  if (uPencilTexture > 0.5) {
+    vec3 paperTone = vec3(250.0 / 255.0, 249.0 / 255.0, 247.0 / 255.0);
+    vec3 graphiteColor = vec3(58.0 / 255.0, 61.0 / 255.0, 66.0 / 255.0);
+    float h = paperHeight(vUv * uResolution);
+    float toothMask = mix(0.46, 1.05, smoothstep(0.16, 0.84, h));
+    float alpha = clamp(max(stroke * toothMask, guideAlpha * 0.88), 0.0, 0.94);
+    fragColor = vec4(mix(paperTone, graphiteColor, alpha), 1.0);
+  } else {
+    vec3 paperTone = vec3(1.0);
+    vec3 cleanInk = vec3(28.0 / 255.0, 30.0 / 255.0, 34.0 / 255.0);
+    float alpha = clamp(max(stroke, guideAlpha), 0.0, 0.96);
+    fragColor = vec4(mix(paperTone, cleanInk, alpha), 1.0);
+  }
+}
+`;
+
 function compileShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
   const shader = gl.createShader(type);
   if (!shader) throw new Error('WebGL2 shader creation failed');
@@ -480,6 +659,9 @@ export class WebGLWatercolorEngine {
   private progPass2: WebGLProgram;
   private progPass3: WebGLProgram;
   private progPass4: WebGLProgram;
+  private progSketchH: WebGLProgram;
+  private progSketchV: WebGLProgram;
+  private progSketchFinal: WebGLProgram;
 
   private srcTex: WebGLTexture;
   private lutTex: WebGLTexture;
@@ -488,6 +670,9 @@ export class WebGLWatercolorEngine {
   private fboWetWash: FboTarget | null = null;
   private fboColored: FboTarget | null = null;
   private fboFinal: FboTarget | null = null;
+  private fboSketchH: FboTarget | null = null;
+  private fboSketchV: FboTarget | null = null;
+  private fboSketchFinal: FboTarget | null = null;
 
   private lastPass12Key = '';
   private lastLutKey = '';
@@ -527,6 +712,9 @@ export class WebGLWatercolorEngine {
     this.progPass2 = createProgram(gl, PASS2_WARP_WETEDGE_FRAG);
     this.progPass3 = createProgram(gl, PASS3_INK_PALETTE_FRAG);
     this.progPass4 = createProgram(gl, PASS4_PAPER_FRAG);
+    this.progSketchH = createProgram(gl, PASS_SKETCH_BLUR_H_FRAG);
+    this.progSketchV = createProgram(gl, PASS_SKETCH_BLUR_V_FRAG);
+    this.progSketchFinal = createProgram(gl, PASS_SKETCH_XDOG_FRAG);
 
     for (const prog of [
       this.progPass1A,
@@ -534,6 +722,9 @@ export class WebGLWatercolorEngine {
       this.progPass2,
       this.progPass3,
       this.progPass4,
+      this.progSketchH,
+      this.progSketchV,
+      this.progSketchFinal,
     ]) {
       const loc = gl.getAttribLocation(prog, 'aPos');
       gl.enableVertexAttribArray(loc);
@@ -579,6 +770,9 @@ export class WebGLWatercolorEngine {
     destroy(this.fboWetWash);
     destroy(this.fboColored);
     destroy(this.fboFinal);
+    destroy(this.fboSketchH);
+    destroy(this.fboSketchV);
+    destroy(this.fboSketchFinal);
 
     const makeFbo = (): FboTarget => {
       const tex = gl.createTexture()!;
@@ -600,6 +794,9 @@ export class WebGLWatercolorEngine {
     this.fboWetWash = makeFbo();
     this.fboColored = makeFbo();
     this.fboFinal = makeFbo();
+    this.fboSketchH = makeFbo();
+    this.fboSketchV = makeFbo();
+    this.fboSketchFinal = makeFbo();
     this.lastPass12Key = '';
   }
 
@@ -810,6 +1007,95 @@ export class WebGLWatercolorEngine {
     return new Uint8ClampedArray(out.buffer);
   }
 
+  /**
+   * Renders the XDoG watercolor underdrawing using Pass 1 smoothed wash (fboWash)
+   * and structure tensor (fboTensor) already populated by render().
+   */
+  public renderSketch(params: WebGLPassParams): Uint8ClampedArray {
+    const gl = this.gl;
+    const { width, height, settings } = params;
+    const mode =
+      MODE_SHADER_CONFIGS.find((m) => m.id === settings.stylePresetId) ?? MODE_SHADER_CONFIGS[0];
+
+    if (!this.fboWash || !this.fboTensor || this.fboW !== width || this.fboH !== height) {
+      throw new Error('renderSketch must be called after render() for matching dimensions');
+    }
+
+    gl.viewport(0, 0, width, height);
+    gl.bindVertexArray(this.vao);
+
+    const resScale = Math.max(width, height) / 720;
+    const areaCm2 = Math.max(50, settings.paperWidthCm * settings.paperHeightCm);
+    const paperSimplifyRatio = Math.max(0.82, Math.min(1.55, 1.32 - (Math.sqrt(areaCm2) - 14) / 55));
+    const userSimplify = 0.68 + (settings.sketchSimplification / 100) * 1.15;
+    const effectiveSigma = Math.max(
+      0.95,
+      Math.min(3.8, mode.xdogSigma * paperSimplifyRatio * userSimplify * Math.max(0.75, resScale))
+    );
+    const effectiveThresh =
+      mode.xdogThreshold +
+      ((settings.sketchSensitivity - 55) / 100) * 0.025 -
+      ((settings.sketchSimplification - 52) / 100) * 0.016;
+    const weight = 0.28 + (settings.sketchWeight / 100) * 0.85;
+
+    // Pass S1: Horizontal Separable Gaussian
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboSketchH!.fbo);
+    gl.useProgram(this.progSketchH);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboWash.tex);
+    gl.uniform1i(gl.getUniformLocation(this.progSketchH, 'uWash'), 0);
+    gl.uniform2f(gl.getUniformLocation(this.progSketchH, 'uTexel'), 1 / width, 1 / height);
+    gl.uniform1f(gl.getUniformLocation(this.progSketchH, 'uSigma'), effectiveSigma);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    // Pass S2: Vertical Separable Gaussian
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboSketchV!.fbo);
+    gl.useProgram(this.progSketchV);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboSketchH!.tex);
+    gl.uniform1i(gl.getUniformLocation(this.progSketchV, 'uSketchH'), 0);
+    gl.uniform2f(gl.getUniformLocation(this.progSketchV, 'uTexel'), 1 / width, 1 / height);
+    gl.uniform1f(gl.getUniformLocation(this.progSketchV, 'uSigma'), effectiveSigma);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    // Pass S3: XDoG + Coherence + 3-Step Shadow Boundary + Graphite Paper Tooth
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboSketchFinal!.fbo);
+    gl.useProgram(this.progSketchFinal);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboSketchV!.tex);
+    gl.uniform1i(gl.getUniformLocation(this.progSketchFinal, 'uSketchBlur'), 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboTensor.tex);
+    gl.uniform1i(gl.getUniformLocation(this.progSketchFinal, 'uTensor'), 1);
+    gl.uniform2f(gl.getUniformLocation(this.progSketchFinal, 'uTexel'), 1 / width, 1 / height);
+    gl.uniform2f(gl.getUniformLocation(this.progSketchFinal, 'uResolution'), width, height);
+    gl.uniform1f(gl.getUniformLocation(this.progSketchFinal, 'uSharpness'), mode.xdogSharpness);
+    gl.uniform1f(gl.getUniformLocation(this.progSketchFinal, 'uThreshold'), effectiveThresh);
+    gl.uniform1f(gl.getUniformLocation(this.progSketchFinal, 'uWeight'), weight);
+    gl.uniform1f(
+      gl.getUniformLocation(this.progSketchFinal, 'uHighlightSuppress'),
+      mode.sketchHighlightSuppress
+    );
+    gl.uniform1f(
+      gl.getUniformLocation(this.progSketchFinal, 'uCoherenceBoost'),
+      mode.sketchCoherenceBoost
+    );
+    gl.uniform1f(
+      gl.getUniformLocation(this.progSketchFinal, 'uShadowBoundary'),
+      settings.sketchShadowBoundary ? 1.0 : 0.0
+    );
+    gl.uniform1f(
+      gl.getUniformLocation(this.progSketchFinal, 'uPencilTexture'),
+      settings.sketchPencilTexture ? 1.0 : 0.0
+    );
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboSketchFinal!.fbo);
+    const out = new Uint8Array(width * height * 4);
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, out);
+    return new Uint8ClampedArray(out.buffer);
+  }
+
   public dispose() {
     const gl = this.gl;
     gl.deleteProgram(this.progPass1A);
@@ -817,6 +1103,9 @@ export class WebGLWatercolorEngine {
     gl.deleteProgram(this.progPass2);
     gl.deleteProgram(this.progPass3);
     gl.deleteProgram(this.progPass4);
+    gl.deleteProgram(this.progSketchH);
+    gl.deleteProgram(this.progSketchV);
+    gl.deleteProgram(this.progSketchFinal);
     gl.deleteTexture(this.srcTex);
     gl.deleteTexture(this.lutTex);
     gl.deleteBuffer(this.vbo);

@@ -66,6 +66,11 @@ export interface ModeShaderConfig {
   contrastBoost: number;
   highlightClip: number;
   paperStrength: number;
+  xdogSigma: number;
+  xdogSharpness: number;
+  xdogThreshold: number;
+  sketchHighlightSuppress: number;
+  sketchCoherenceBoost: number;
 }
 
 export type StudioViewMode = 'watercolor' | 'compare' | 'value' | 'sketch' | 'steps';
@@ -94,10 +99,14 @@ export interface WatercolorSettings {
   cmGridStepCm: 1 | 2 | 5;
   simplificationPresetId: SimplificationPresetId;
   simplificationScale: number;
-  /** Pre-adjustment controls before watercolor conversion */
+  /** Pass 0 Photo Pre-Conditioning controls */
   preExposure: number; // -40 to +40
   preContrast: number; // -40 to +40
   preWarmth: number; // -40 to +40
+  preShadowLift: number; // 0 to 100
+  preHighlightCompress: number; // 0 to 100
+  preLocalContrast: number; // 0 to 100
+  preAutoWhiteBalance: boolean;
   /** Core user controls */
   detailOffset: number; // -50 to +50
   brushOffset: number; // -50 to +50
@@ -106,15 +115,21 @@ export interface WatercolorSettings {
   wetEdgeIntensity: number; // 0 to 100
   paperGrain: number; // 0 to 100
   inkLineStrength: number; // 0 to 100
-  paletteRemapStrength: number; // 0 to 100 (default 55 balanced warmth + palette)
+  paletteRemapStrength: number; // 0 to 100 (default 58 balanced warmth + palette)
   /** Debug Pass Inspector (1..4, 4 = final output) */
   debugPass: 1 | 2 | 3 | 4;
   /** Value map quantization steps */
   valueSteps: 3 | 5 | 7;
   /** Sketch underdrawing line sensitivity (0 to 100) */
   sketchSensitivity: number;
-  /** Sketch line darkness/weight (0 to 100) */
+  /** Sketch detail simplification (0 = fine, 100 = very bold contour only) */
+  sketchSimplification: number;
+  /** Sketch line darkness/weight (20 to 100) */
   sketchWeight: number;
+  /** Show 3-step tonal shadow boundary dashed guidelines */
+  sketchShadowBoundary: boolean;
+  /** True = Graphite texture on paper tooth; False = Crisp clean tracing lines */
+  sketchPencilTexture: boolean;
 }
 
 export interface SizeMetrics {

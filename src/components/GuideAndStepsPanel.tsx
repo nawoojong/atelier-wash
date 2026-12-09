@@ -74,12 +74,12 @@ export const GuideAndStepsPanel: React.FC<GuideAndStepsPanelProps> = ({
 
       <hr className="border-zinc-200" />
 
-      {/* Underdrawing / Sketch Controls */}
+      {/* Underdrawing / XDoG Pencil Sketch Controls */}
       <div className="flex flex-col gap-3">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-1.5 text-sm font-semibold text-zinc-900">
             <Pencil className="h-4 w-4 text-[#1D4ED8]" />
-            <span>밑그림 윤곽선 추출</span>
+            <span>수채화 전용 연필 밑그림</span>
           </div>
           <button
             type="button"
@@ -92,21 +92,21 @@ export const GuideAndStepsPanel: React.FC<GuideAndStepsPanelProps> = ({
 
         <label className="flex flex-col gap-1.5">
           <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-zinc-700">윤곽선 민감도 (질감 억제 연동)</span>
+            <span className="font-medium text-zinc-700">디테일 단순화 (큰 윤곽만 ↔ 세밀하게)</span>
             <span className="font-mono text-zinc-600 tabular-nums">
-              {settings.sketchSensitivity}%
+              {settings.sketchSimplification}%
             </span>
           </div>
           <input
             type="range"
-            min={10}
-            max={95}
-            value={settings.sketchSensitivity}
-            onChange={(e) => onUpdate({ sketchSensitivity: Number(e.target.value) })}
+            min={0}
+            max={100}
+            value={settings.sketchSimplification}
+            onChange={(e) => onUpdate({ sketchSimplification: Number(e.target.value) })}
             className="studio-slider w-full"
           />
           <span className="text-[11px] text-zinc-400">
-            단순화 강도가 높을수록 벽돌·자갈 등 미세 질감 선은 자동으로 생략됩니다.
+            올릴수록 벽돌·잔잎 질감은 지우고 큰 형태 경계만 남깁니다. (화지 크기에 자동 연동)
           </span>
         </label>
 
@@ -117,10 +117,67 @@ export const GuideAndStepsPanel: React.FC<GuideAndStepsPanelProps> = ({
           </div>
           <input
             type="range"
-            min={15}
+            min={20}
             max={100}
             value={settings.sketchWeight}
             onChange={(e) => onUpdate({ sketchWeight: Number(e.target.value) })}
+            className="studio-slider w-full"
+          />
+        </label>
+
+        <label className="flex items-center justify-between rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs">
+          <div>
+            <p className="font-medium text-zinc-800">그림자 경계선 표시</p>
+            <p className="text-[11px] text-zinc-500">
+              빛과 그림자가 나뉘는 명암 구역 경계를 점선으로 표시합니다.
+            </p>
+          </div>
+          <input
+            type="checkbox"
+            checked={settings.sketchShadowBoundary}
+            onChange={(e) => onUpdate({ sketchShadowBoundary: e.target.checked })}
+            className="h-4 w-4 accent-[#1D4ED8] shrink-0"
+          />
+        </label>
+
+        <div className="grid grid-cols-2 gap-1 rounded-lg bg-zinc-100 p-1">
+          <button
+            type="button"
+            onClick={() => onUpdate({ sketchPencilTexture: true })}
+            className={`rounded-md py-1.5 text-[11px] font-medium transition-colors ${
+              settings.sketchPencilTexture
+                ? 'bg-white text-[#111827] shadow-xs'
+                : 'text-zinc-600 hover:text-zinc-900'
+            }`}
+          >
+            연필 질감 (종이 결)
+          </button>
+          <button
+            type="button"
+            onClick={() => onUpdate({ sketchPencilTexture: false })}
+            className={`rounded-md py-1.5 text-[11px] font-medium transition-colors ${
+              !settings.sketchPencilTexture
+                ? 'bg-white text-[#111827] shadow-xs'
+                : 'text-zinc-600 hover:text-zinc-900'
+            }`}
+          >
+            깔끔한 선화 (트레이싱)
+          </button>
+        </div>
+
+        <label className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-zinc-700">윤곽선 검출 민감도</span>
+            <span className="font-mono text-zinc-600 tabular-nums">
+              {settings.sketchSensitivity}%
+            </span>
+          </div>
+          <input
+            type="range"
+            min={10}
+            max={95}
+            value={settings.sketchSensitivity}
+            onChange={(e) => onUpdate({ sketchSensitivity: Number(e.target.value) })}
             className="studio-slider w-full"
           />
         </label>

@@ -192,38 +192,260 @@ export function fitRgbaToPaperAspect(
   return { data: out, width: outW, height: outH };
 }
 
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(1e-5, edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+function separableBoxBlur2Pass(
+  field: Float32Array,
+  w: number,
+  h: number,
+  radius: number
+): Float32Array {
+  let curr: Float32Array = new Float32Array(field);
+  const tmp = new Float32Array(w * h);
+
+  for (let pass = 0; pass < 2; pass++) {
+    // Horizontal
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      let sum = 0;
+      let count = 0;
+      for (let x = 0; x <= Math.min(w - 1, radius); x++) {
+        sum += curr[row + x];
+        count++;
+      }
+      for (let x = 0; x < w; x++) {
+        tmp[row + x] = sum / count;
+        const nextIdx = x + radius + 1;
+        if (nextIdx < w) {
+          sum += curr[row + nextIdx];
+          count++;
+        }
+        const prevIdx = x - radius;
+        if (prevIdx >= 0) {
+          sum -= curr[row + prevIdx];
+          count--;
+        }
+      }
+    }
+    // Vertical
+    const out = new Float32Array(w * h);
+    for (let x = 0; x < w; x++) {
+      let sum = 0;
+      let count = 0;
+      for (let y = 0; y <= Math.min(h - 1, radius); y++) {
+        sum += tmp[y * w + x];
+        count++;
+      }
+      for (let y = 0; y < h; y++) {
+        out[y * w + x] = sum / count;
+        const nextY = y + radius + 1;
+        if (nextY < h) {
+          sum += tmp[nextY * w + x];
+          count++;
+        }
+        const prevY = y - radius;
+        if (prevY >= 0) {
+          sum -= tmp[prevY * w + x];
+          count--;
+        }
+      }
+    }
+    curr = out;
+  }
+  return curr;
+}
+
 /**
- * Applies exposure, contrast, and warmth pre-adjustments to RGBA buffer.
+ * Pass 0: Photo Pre-Conditioning
+ * Applies optional Auto White Balance, Local Shadow Lift, Highlight Margin Compression,
+ * medium-radius (R ~ 18px) Local Contrast, extreme shadow noise desaturation,
+ * and manual Exposure / Contrast / Warmth adjustments cleanly before watercolor conversion.
  */
 export function applyPreAdjustments(
   src: Uint8ClampedArray,
-  exposure: number,
-  contrast: number,
-  warmth: number
+  width: number,
+  height: number,
+  settings: Pick<
+    WatercolorSettings,
+    | 'preExposure'
+    | 'preContrast'
+    | 'preWarmth'
+    | 'preShadowLift'
+    | 'preHighlightCompress'
+    | 'preLocalContrast'
+    | 'preAutoWhiteBalance'
+  >
 ): Uint8ClampedArray {
-  if (exposure === 0 && contrast === 0 && warmth === 0) {
+  const {
+    preExposure,
+    preContrast,
+    preWarmth,
+    preShadowLift,
+    preHighlightCompress,
+    preLocalContrast,
+    preAutoWhiteBalance,
+  } = settings;
+
+  if (
+    preExposure === 0 &&
+    preContrast === 0 &&
+    preWarmth === 0 &&
+    preShadowLift === 0 &&
+    preHighlightCompress === 0 &&
+    preLocalContrast === 0 &&
+    !preAutoWhiteBalance
+  ) {
     return src;
   }
 
   const out = new Uint8ClampedArray(src.length);
-  const expFactor = Math.pow(2, exposure / 45);
-  const cVal = contrast * 2.1;
+  const expFactor = Math.pow(2, preExposure / 45);
+  const cVal = preContrast * 2.1;
   const contrastFactor = (259 * (cVal + 255)) / (255 * (259 - cVal));
-  const warmShift = warmth * 0.65;
+  const warmShift = preWarmth * 0.65;
 
-  for (let i = 0; i < src.length; i += 4) {
-    let r = src[i] * expFactor;
-    let g = src[i + 1] * expFactor;
-    let b = src[i + 2] * expFactor;
+  const needIllumMap = preShadowLift > 0 || preLocalContrast > 0;
+  const dw = Math.max(16, Math.floor(width / 4));
+  const dh = Math.max(16, Math.floor(height / 4));
 
-    r = contrastFactor * (r - 128) + 128 + warmShift;
-    g = contrastFactor * (g - 128) + 128 + warmShift * 0.12;
-    b = contrastFactor * (b - 128) + 128 - warmShift;
+  let wbR = 1.0;
+  let wbG = 1.0;
+  let wbB = 1.0;
+  let baseLumField: Float32Array | null = null;
+  let localLumField: Float32Array | null = null;
 
-    out[i] = clamp255(r);
-    out[i + 1] = clamp255(g);
-    out[i + 2] = clamp255(b);
-    out[i + 3] = 255;
+  if (needIllumMap || preAutoWhiteBalance) {
+    const downLum = new Float32Array(dw * dh);
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+
+    for (let dy = 0; dy < dh; dy++) {
+      const sy = Math.min(height - 1, dy * 4);
+      for (let dx = 0; dx < dw; dx++) {
+        const sx = Math.min(width - 1, dx * 4);
+        const p = (sy * width + sx) * 4;
+        const r = src[p];
+        const g = src[p + 1];
+        const b = src[p + 2];
+        sumR += r;
+        sumG += g;
+        sumB += b;
+        downLum[dy * dw + dx] = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      }
+    }
+
+    if (preAutoWhiteBalance) {
+      const n = dw * dh;
+      const avgR = sumR / n;
+      const avgG = sumG / n;
+      const avgB = sumB / n;
+      const avgGray = (avgR + avgG + avgB) / 3;
+      const gainR = Math.max(0.84, Math.min(1.2, avgGray / Math.max(12, avgR)));
+      const gainG = Math.max(0.88, Math.min(1.14, avgGray / Math.max(12, avgG)));
+      const gainB = Math.max(0.84, Math.min(1.2, avgGray / Math.max(12, avgB)));
+      // Gentle 65% neutralization preserves natural atmosphere while removing blue/yellow casts
+      wbR = 1 + (gainR - 1) * 0.65;
+      wbG = 1 + (gainG - 1) * 0.65;
+      wbB = 1 + (gainB - 1) * 0.65;
+    }
+
+    if (preShadowLift > 0) {
+      baseLumField = separableBoxBlur2Pass(downLum, dw, dh, 6);
+    }
+    if (preLocalContrast > 0) {
+      localLumField = separableBoxBlur2Pass(downLum, dw, dh, 4);
+    }
+  }
+
+  const sampleBilinear = (field: Float32Array, x: number, y: number): number => {
+    const fx = Math.max(0, Math.min(dw - 1.001, x * 0.25));
+    const fy = Math.max(0, Math.min(dh - 1.001, y * 0.25));
+    const x0 = Math.floor(fx);
+    const y0 = Math.floor(fy);
+    const x1 = Math.min(dw - 1, x0 + 1);
+    const y1 = Math.min(dh - 1, y0 + 1);
+    const dx = fx - x0;
+    const dy = fy - y0;
+    const top = field[y0 * dw + x0] * (1 - dx) + field[y0 * dw + x1] * dx;
+    const bot = field[y1 * dw + x0] * (1 - dx) + field[y1 * dw + x1] * dx;
+    return top * (1 - dy) + bot * dy;
+  };
+
+  const shadowGain = preShadowLift / 100;
+  const hlComp = (preHighlightCompress / 100) * 1.65;
+  const lcGain = (preLocalContrast / 100) * 0.85;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4;
+      let r = src[i] * wbR * expFactor + warmShift;
+      let g = src[i + 1] * wbG * expFactor + warmShift * 0.12;
+      let b = src[i + 2] * wbB * expFactor - warmShift;
+
+      r = Math.max(0, r);
+      g = Math.max(0, g);
+      b = Math.max(0, b);
+
+      let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+
+      // Suppress chromatic noise in extreme shadows (L < 0.15) before lifting
+      if (lum < 0.16 && (shadowGain > 0 || lcGain > 0)) {
+        const lowMask = 1 - smoothstep(0.02, 0.16, lum);
+        const desat = lowMask * Math.min(0.75, 0.3 + shadowGain * 0.45);
+        const gray = lum * 255;
+        r = r * (1 - desat) + gray * desat;
+        g = g * (1 - desat) + gray * desat;
+        b = b * (1 - desat) + gray * desat;
+      }
+
+      // 1.1 Local Shadow Lift based on low-frequency L_base
+      if (baseLumField && shadowGain > 0) {
+        const lBase = sampleBilinear(baseLumField, x, y);
+        const shadowMask = 1.0 - smoothstep(0.02, 0.45, lBase);
+        const liftFactor = 1.0 + shadowGain * 1.35 * shadowMask;
+        r *= liftFactor;
+        g *= liftFactor;
+        b *= liftFactor;
+        lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      }
+
+      // 1.2 Medium-Radius (R ~ 18px) Local Contrast
+      if (localLumField && lcGain > 0 && lum > 1e-4) {
+        const lLocal = sampleBilinear(localLumField, x, y);
+        const targetL = Math.max(0, Math.min(1, lum + (lum - lLocal) * lcGain));
+        const ratio = Math.max(0.45, Math.min(1.85, targetL / lum));
+        r *= ratio;
+        g *= ratio;
+        b *= ratio;
+        lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      }
+
+      // 1.1 Highlight Margin Compression (preserve bright white paper separation)
+      if (hlComp > 0 && lum > 0.78) {
+        const knee = 0.78;
+        const t = Math.min(1.3, (lum - knee) / (1.0 - knee));
+        const compressedL = knee + (0.985 - knee) * (((1 + hlComp) * t) / (1 + hlComp * t));
+        const ratio = compressedL / Math.max(1e-4, lum);
+        r *= ratio;
+        g *= ratio;
+        b *= ratio;
+      }
+
+      if (preContrast !== 0) {
+        r = contrastFactor * (r - 128) + 128;
+        g = contrastFactor * (g - 128) + 128;
+        b = contrastFactor * (b - 128) + 128;
+      }
+
+      out[i] = clamp255(r);
+      out[i + 1] = clamp255(g);
+      out[i + 2] = clamp255(b);
+      out[i + 3] = 255;
+    }
   }
 
   return out;
@@ -390,7 +612,8 @@ export function runWatercolorPipelineRaw(
   settings: WatercolorSettings,
   gamutModel: PaletteGamutModel,
   precomputedAdjustedSource?: Uint8ClampedArray,
-  precomputedWatercolorBuffer?: Uint8ClampedArray
+  precomputedWatercolorBuffer?: Uint8ClampedArray,
+  precomputedSketchBuffer?: Uint8ClampedArray
 ): RawPipelineResult {
   let width = rawWidth;
   let height = rawHeight;
@@ -409,12 +632,7 @@ export function runWatercolorPipelineRaw(
     );
     width = fitted.width;
     height = fitted.height;
-    src = applyPreAdjustments(
-      fitted.data,
-      settings.preExposure,
-      settings.preContrast,
-      settings.preWarmth
-    );
+    src = applyPreAdjustments(fitted.data, width, height, settings);
   }
 
   const mode =
@@ -527,7 +745,26 @@ export function runWatercolorPipelineRaw(
   }
 
   const valueOut = new Uint8ClampedArray(wcOut.length);
-  const sketchOut = new Uint8ClampedArray(wcOut.length);
+  const sketchOut = precomputedSketchBuffer
+    ? precomputedSketchBuffer
+    : new Uint8ClampedArray(wcOut.length);
+
+  // CPU XDoG fallback fields only computed when WebGL2 sketch buffer is unavailable
+  let cpuG1: Float32Array | null = null;
+  let cpuG2: Float32Array | null = null;
+  let cpuValSmooth: Float32Array | null = null;
+
+  if (!precomputedSketchBuffer) {
+    const wcLumNorm = new Float32Array(totalPixels);
+    for (let i = 0; i < totalPixels; i++) {
+      const p = i * 4;
+      wcLumNorm[i] = (0.299 * wcOut[p] + 0.587 * wcOut[p + 1] + 0.114 * wcOut[p + 2]) / 255;
+    }
+    const rBase = Math.max(1, Math.round(mode.xdogSigma * (0.75 + (settings.sketchSimplification / 100) * 1.1)));
+    cpuG1 = separableBoxBlur2Pass(wcLumNorm, width, height, rBase);
+    cpuG2 = separableBoxBlur2Pass(wcLumNorm, width, height, Math.max(2, Math.round(rBase * 1.65)));
+    cpuValSmooth = separableBoxBlur2Pass(wcLumNorm, width, height, Math.max(3, Math.round(rBase * 2.4)));
+  }
 
   const stepBuffers = [
     new Uint8ClampedArray(wcOut.length),
@@ -547,9 +784,11 @@ export function runWatercolorPipelineRaw(
   const stageSamples: Array<Array<[number, number, number]>> = [[], [], [], []];
   const globalSamples: Array<[number, number, number]> = [];
 
-  const simplificationBias = (1 - baseMetrics.effectiveDetailPreserve) * 14;
-  const sketchThresh = 16 + (100 - settings.sketchSensitivity) * 0.65 + simplificationBias;
-  const sketchDarkness = 0.35 + (settings.sketchWeight / 100) * 0.65;
+  const sketchThresh =
+    mode.xdogThreshold +
+    ((settings.sketchSensitivity - 55) / 100) * 0.025 -
+    ((settings.sketchSimplification - 52) / 100) * 0.016;
+  const sketchDarkness = 0.28 + (settings.sketchWeight / 100) * 0.85;
   const sampleStride = Math.max(1, Math.floor(totalPixels / 2400));
 
   for (let y = 0; y < height; y++) {
@@ -561,22 +800,12 @@ export function runWatercolorPipelineRaw(
 
       const pixelIdx = y * width + x;
       const idx = pixelIdx * 4;
-      const pL = (y * width + xm) * 4;
-      const pR = (y * width + xp) * 4;
-      const pU = (ym * width + x) * 4;
-      const pD = (yp * width + x) * 4;
 
       const wr = wcOut[idx];
       const wg = wcOut[idx + 1];
       const wb = wcOut[idx + 2];
 
       const lumC = 0.299 * wr + 0.587 * wg + 0.114 * wb;
-      const lumL = 0.299 * wcOut[pL] + 0.587 * wcOut[pL + 1] + 0.114 * wcOut[pL + 2];
-      const lumR = 0.299 * wcOut[pR] + 0.587 * wcOut[pR + 1] + 0.114 * wcOut[pR + 2];
-      const lumU = 0.299 * wcOut[pU] + 0.587 * wcOut[pU + 1] + 0.114 * wcOut[pU + 2];
-      const lumD = 0.299 * wcOut[pD] + 0.587 * wcOut[pD + 1] + 0.114 * wcOut[pD + 2];
-
-      const grad = Math.abs(lumR - lumL) + Math.abs(lumD - lumU);
 
       // Value Map (3, 5, or 7 steps)
       const vSteps = settings.valueSteps;
@@ -588,27 +817,46 @@ export function runWatercolorPipelineRaw(
       valueOut[idx + 2] = clamp255(qVal + 3);
       valueOut[idx + 3] = 255;
 
-      // Underdrawing
-      const sLumL = structLum[y * width + xm];
-      const sLumR = structLum[y * width + xp];
-      const sLumU = structLum[ym * width + x];
-      const sLumD = structLum[yp * width + x];
-      const sGrad = Math.sqrt(
-        (sLumR - sLumL) * (sLumR - sLumL) + (sLumD - sLumU) * (sLumD - sLumU)
-      );
-      const combinedEdge =
-        sGrad * (0.45 + baseMetrics.effectiveDetailPreserve * 0.55) + grad * 0.42;
+      // CPU XDoG Underdrawing Fallback (only runs if WebGL2 sketch buffer is absent)
+      let lineStrength = 0;
+      if (!precomputedSketchBuffer && cpuG1 && cpuG2 && cpuValSmooth) {
+        const g1 = cpuG1[pixelIdx];
+        const g2 = cpuG2[pixelIdx];
+        const xdog = 1 + mode.xdogSharpness * (g1 - 0.992 * g2);
+        let stroke = xdog < sketchThresh ? Math.min(1, Math.max(0, -Math.tanh(5.8 * (xdog - sketchThresh)))) : 0;
+        const hlFactor = 1 - mode.sketchHighlightSuppress * smoothstep(0.66, 0.9, g2);
+        stroke = Math.min(1, stroke * hlFactor * sketchDarkness);
 
-      const lineStrength =
-        combinedEdge > sketchThresh
-          ? Math.min(1, ((combinedEdge - sketchThresh) / 62) * sketchDarkness)
-          : 0;
-      const paperTone = 250;
-      const pencilVal = clamp255(paperTone - lineStrength * 205);
-      sketchOut[idx] = pencilVal;
-      sketchOut[idx + 1] = clamp255(pencilVal - lineStrength * 3);
-      sketchOut[idx + 2] = clamp255(pencilVal - lineStrength * 6);
-      sketchOut[idx + 3] = 255;
+        let guideAlpha = 0;
+        if (settings.sketchShadowBoundary) {
+          const z = (v: number) => (v >= 0.68 ? 2 : v >= 0.36 ? 1 : 0);
+          const zC = z(cpuValSmooth[pixelIdx]);
+          const diff =
+            zC !== z(cpuValSmooth[y * width + xm]) ||
+            zC !== z(cpuValSmooth[y * width + xp]) ||
+            zC !== z(cpuValSmooth[ym * width + x]) ||
+            zC !== z(cpuValSmooth[yp * width + x]);
+          if (diff && (((x + y) % 10) < 5)) {
+            guideAlpha = 0.27;
+          }
+        }
+
+        const paperFactor = settings.sketchPencilTexture ? 0.55 + 0.5 * paperGrainNoise(x, y) : 1.0;
+        lineStrength = Math.min(0.95, Math.max(stroke * paperFactor, guideAlpha));
+        const bgR = settings.sketchPencilTexture ? 250 : 255;
+        const bgG = settings.sketchPencilTexture ? 249 : 255;
+        const bgB = settings.sketchPencilTexture ? 247 : 255;
+        const fgR = settings.sketchPencilTexture ? 58 : 28;
+        const fgG = settings.sketchPencilTexture ? 61 : 30;
+        const fgB = settings.sketchPencilTexture ? 66 : 34;
+
+        sketchOut[idx] = clamp255(bgR * (1 - lineStrength) + fgR * lineStrength);
+        sketchOut[idx + 1] = clamp255(bgG * (1 - lineStrength) + fgG * lineStrength);
+        sketchOut[idx + 2] = clamp255(bgB * (1 - lineStrength) + fgB * lineStrength);
+        sketchOut[idx + 3] = 255;
+      } else {
+        lineStrength = (255 - sketchOut[idx]) / 255;
+      }
 
       // 4 Tonal Zones
       let stage = 3;

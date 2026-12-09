@@ -43,6 +43,7 @@ interface CanvasViewportProps {
   gridDark: boolean;
   onToggleGridColor: () => void;
   settings: WatercolorSettings;
+  onUpdateSettings: (patch: Partial<WatercolorSettings>) => void;
   sizeMetrics: SizeMetrics | null;
   activePigmentCount: number;
   eyedropperPoint: { x: number; y: number } | null;
@@ -100,6 +101,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   gridDark,
   onToggleGridColor,
   settings,
+  onUpdateSettings,
   sizeMetrics,
   activePigmentCount,
   eyedropperPoint,
@@ -700,6 +702,95 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 </div>
               );
             })}
+          </div>
+        </div>
+      )}
+
+      {/* Quick Underdrawing Controls when in sketch view */}
+      {viewMode === 'sketch' && !compactMobileDock && (
+        <div className="rounded-xl border border-zinc-200 bg-white p-3">
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-zinc-900">
+              수채화 연필 밑그림 빠른 조절
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateSettings({ sketchShadowBoundary: !settings.sketchShadowBoundary })
+                }
+                className={`min-h-[30px] rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  settings.sketchShadowBoundary
+                    ? 'border-[#1D4ED8] bg-[#1D4ED8]/8 text-[#1D4ED8]'
+                    : 'border-zinc-200 bg-zinc-50 text-zinc-700 hover:bg-zinc-100'
+                }`}
+              >
+                그림자 경계선 {settings.sketchShadowBoundary ? 'ON' : 'OFF'}
+              </button>
+
+              <div className="flex items-center rounded-lg bg-zinc-100 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => onUpdateSettings({ sketchPencilTexture: true })}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    settings.sketchPencilTexture
+                      ? 'bg-white text-zinc-900 shadow-xs'
+                      : 'text-zinc-600 hover:text-zinc-900'
+                  }`}
+                >
+                  연필 질감
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onUpdateSettings({ sketchPencilTexture: false })}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    !settings.sketchPencilTexture
+                      ? 'bg-white text-zinc-900 shadow-xs'
+                      : 'text-zinc-600 hover:text-zinc-900'
+                  }`}
+                >
+                  깔끔한 선화
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="flex flex-col gap-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-medium text-zinc-700">디테일 단순화 (큰 윤곽 위주)</span>
+                <span className="font-mono text-zinc-500 tabular-nums">
+                  {settings.sketchSimplification}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={settings.sketchSimplification}
+                onChange={(e) =>
+                  onUpdateSettings({ sketchSimplification: Number(e.target.value) })
+                }
+                className="studio-slider w-full"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-medium text-zinc-700">연필 진하기</span>
+                <span className="font-mono text-zinc-500 tabular-nums">
+                  {settings.sketchWeight}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={20}
+                max={100}
+                value={settings.sketchWeight}
+                onChange={(e) => onUpdateSettings({ sketchWeight: Number(e.target.value) })}
+                className="studio-slider w-full"
+              />
+            </label>
           </div>
         </div>
       )}

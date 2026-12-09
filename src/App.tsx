@@ -60,6 +60,10 @@ const DEFAULT_SETTINGS: WatercolorSettings = {
   preExposure: 0,
   preContrast: 0,
   preWarmth: 0,
+  preShadowLift: 28,
+  preHighlightCompress: 24,
+  preLocalContrast: 22,
+  preAutoWhiteBalance: false,
   detailOffset: 0,
   brushOffset: 0,
   wetnessSpread: 50,
@@ -70,8 +74,11 @@ const DEFAULT_SETTINGS: WatercolorSettings = {
   paletteRemapStrength: 58,
   debugPass: 4,
   valueSteps: 5,
-  sketchSensitivity: 58,
-  sketchWeight: 72,
+  sketchSensitivity: 55,
+  sketchSimplification: 52,
+  sketchWeight: 74,
+  sketchShadowBoundary: false,
+  sketchPencilTexture: true,
 };
 
 type InspectorTab = 'size' | 'palette' | 'guides';
@@ -387,40 +394,60 @@ export default function App() {
       );
       const adjusted = applyPreAdjustments(
         fitted.data,
-        settings.preExposure,
-        settings.preContrast,
-        settings.preWarmth
+        fitted.width,
+        fitted.height,
+        settings
       );
 
       let glWatercolor: Uint8ClampedArray | undefined;
+      let glSketch: Uint8ClampedArray | undefined;
       if (webglEngineRef.current) {
         try {
           const metrics = computeSizeMetrics(settings);
-          const srcKey = `${sourceVersion}|${settings.aspectFitMode}|${settings.paperWidthCm}|${settings.paperHeightCm}|${settings.preExposure}|${settings.preContrast}|${settings.preWarmth}`;
+          const srcKey = [
+            sourceVersion,
+            settings.aspectFitMode,
+            settings.paperWidthCm,
+            settings.paperHeightCm,
+            settings.preExposure,
+            settings.preContrast,
+            settings.preWarmth,
+            settings.preShadowLift,
+            settings.preHighlightCompress,
+            settings.preLocalContrast,
+            settings.preAutoWhiteBalance ? 1 : 0,
+          ].join('|');
+
+          const passParams = {
+            sourceKey: srcKey,
+            width: fitted.width,
+            height: fitted.height,
+            brushScaleRatio: metrics.brushScaleRatio,
+            settings,
+          };
+
           glWatercolor = webglEngineRef.current.render(
             adjusted,
-            {
-              sourceKey: srcKey,
-              width: fitted.width,
-              height: fitted.height,
-              brushScaleRatio: metrics.brushScaleRatio,
-              settings,
-            },
+            passParams,
             gamutModel,
             gamutSignature
           );
+          glSketch = webglEngineRef.current.renderSketch(passParams);
         } catch {
           webglEngineRef.current = null;
           setIsWebGL2Supported(false);
           glWatercolor = undefined;
+          glSketch = undefined;
         }
       }
 
       if (workerRef.current) {
         const adjCopy = adjusted.slice().buffer;
         const wcCopy = glWatercolor ? glWatercolor.slice().buffer : undefined;
+        const skCopy = glSketch ? glSketch.slice().buffer : undefined;
         const transferList: Transferable[] = [adjCopy];
         if (wcCopy) transferList.push(wcCopy);
+        if (skCopy) transferList.push(skCopy);
 
         const msg: WorkerRequest = {
           jobId: nextJob,
@@ -432,6 +459,7 @@ export default function App() {
           activePigments,
           precomputedAdjustedBuffer: adjCopy,
           precomputedWatercolorBuffer: wcCopy,
+          precomputedSketchBuffer: skCopy,
         };
         workerRef.current.postMessage(msg, { transfer: transferList });
       } else {
@@ -442,7 +470,8 @@ export default function App() {
           settings,
           gamutModel,
           adjusted,
-          glWatercolor
+          glWatercolor,
+          glSketch
         );
         if (nextJob >= jobIdRef.current) {
           setOutputs(hydratePipelineOutputs(raw));
@@ -628,6 +657,7 @@ export default function App() {
     gridDark,
     onToggleGridColor: () => setGridDark((d) => !d),
     settings,
+    onUpdateSettings: handleUpdateSettings,
     sizeMetrics: outputs?.sizeMetrics ?? null,
     activePigmentCount: activePigments.length,
     eyedropperPoint,
